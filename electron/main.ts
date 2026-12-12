@@ -17,6 +17,7 @@ import {
 } from './control';
 import { ClientSession, ConnectRequest, localMonitors } from './client';
 import { ClipboardSync } from './clipboard-sync';
+import { nativeViewerPath } from './native-viewer';
 
 const RENDERER = path.join(__dirname, '..', 'renderer');
 const RELEASES_URL = 'https://github.com/vixco/warp/releases/latest';
@@ -70,6 +71,8 @@ interface Settings {
   mic: boolean;
   muteHost: boolean;
   swapCtrlCmd: boolean;
+  /** Windows: show the picture with warp-viewer.exe instead of a browser window. */
+  nativeViewer: boolean;
   mainWindowBounds?: { x: number; y: number; width: number; height: number };
 }
 
@@ -99,6 +102,7 @@ function loadSettings(): Settings {
     mic: saved.mic === true,
     muteHost: saved.muteHost !== false,
     swapCtrlCmd: saved.swapCtrlCmd !== false,
+    nativeViewer: saved.nativeViewer !== false,
     mainWindowBounds: isRecord(saved.mainWindowBounds) ? saved.mainWindowBounds as any : undefined,
   };
 }
@@ -264,6 +268,18 @@ function findHostKey(request: ConnectRequest): string | undefined {
   return Object.values(settings.hosts).find((h) => h.ip === request.ip && h.port === request.port)?.key;
 }
 
+/** What the native viewers report, kept for when something needs looking into. */
+const viewerLogFile = () => path.join(app.getPath('userData'), 'viewer.log');
+function viewerLog(line: string) {
+  try {
+    const file = viewerLogFile();
+    let size = 0;
+    try { size = fs.statSync(file).size; } catch { /* first line */ }
+    const text = `${new Date().toISOString()} ${line}\n`;
+    if (size > 2_000_000) fs.writeFileSync(file, text); else fs.appendFileSync(file, text);
+  } catch { /* the log is a convenience */ }
+}
+
 const session = new ClientSession({
   getDevice: () => ({ id: settings.deviceId, name: deviceName() }),
   rendererDir: RENDERER,
@@ -287,6 +303,9 @@ const session = new ClientSession({
     mic: settings.mic && !LOOPBACK_TEST, muteHost: settings.muteHost, swapCtrlCmd: settings.swapCtrlCmd,
   }),
   onClipboard: (clip) => clientClipboard.apply(clip),
+  nativeViewer: () => (settings.nativeViewer && process.env.WARP_VIEWER !== 'web'
+    ? nativeViewerPath(app.isPackaged ? process.resourcesPath : undefined, app.getAppPath()) : null),
+  log: viewerLog,
   onState: (state) => {
     clientState = state;
     if (state.connected) {
@@ -547,6 +566,7 @@ function publicSettings() {
     mic: settings.mic,
     muteHost: settings.muteHost,
     swapCtrlCmd: settings.swapCtrlCmd,
+    nativeViewer: settings.nativeViewer,
     port: settings.port,
   };
 }
@@ -568,7 +588,7 @@ function wireIpc() {
     const bool = (key: keyof Settings) => {
       if (typeof patch[key] === 'boolean') (settings as any)[key] = patch[key];
     };
-    bool('launchAtLogin'); bool('responsive'); bool('audio'); bool('mic'); bool('muteHost'); bool('swapCtrlCmd');
+    bool('launchAtLogin'); bool('responsive'); bool('audio'); bool('mic'); bool('muteHost'); bool('swapCtrlCmd'); bool('nativeViewer');
     if (typeof patch.quality === 'number') settings.quality = Math.min(2, Math.max(0.5, patch.quality));
     saveSettings();
     applyLoginItemSettings();
@@ -642,6 +662,9 @@ function wireIpc() {
     saveSettings();
     session.broadcast('viewer-setting', patch, event.sender);
     toMain('settings', publicSettings());
+  });
+  ipcMain.on('bar-hide', (event) => {
+    if (session.owns(event.sender)) session.hideBar();
   });
 }
 

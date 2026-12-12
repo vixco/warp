@@ -6,6 +6,7 @@ import { WebSocket } from 'ws';
 import * as path from 'path';
 import { PROTOCOL, MAX_MONITORS, ClipboardPayload } from './control';
 import type { MonitorSpec } from './engine';
+import { NativeViewer, NativeViewerEvent } from './native-viewer';
 
 export interface ConnectRequest {
   hostId?: string;
@@ -38,6 +39,10 @@ export interface ClientOptions {
     muteHost: boolean; swapCtrlCmd: boolean;
   };
   onClipboard: (clip: ClipboardPayload) => void;
+  /** Path of the native viewer when it should be used (Windows only), else null. */
+  nativeViewer?: () => string | null;
+  /** A line for the viewer log. */
+  log?: (line: string) => void;
   onState: (state: { connected: boolean; hostName?: string; reason?: string }) => void;
 }
 
@@ -100,10 +105,18 @@ export class ClientSession {
   private windows: BrowserWindow[] = [];
   private hostName = '';
   private closing = false;
+  // The native viewer: one process per monitor, plus a small window of our
+  // own for the session bar and the sound.
+  private natives: NativeViewer[] = [];
+  private bar: BrowserWindow | null = null;
+  private opened: { request: ConnectRequest; monitors: LocalMonitor[]; session: any } | null = null;
+  /** Set when the native viewer failed; the built-in one is used until Warp restarts. */
+  private nativeFailed = false;
+  private endMessage = '';
 
   constructor(private options: ClientOptions) {}
 
-  get connected(): boolean { return this.windows.length > 0; }
+  get connected(): boolean { return this.windows.length > 0 || this.natives.length > 0; }
 
   connect(request: ConnectRequest): Promise<ConnectResult> {
     this.disconnect('replaced');
@@ -191,15 +204,28 @@ export class ClientSession {
     }
   }
 
-  /** Forwards a message to every viewer window (settings changes, etc.). */
+  /** Forwards a message to every viewer (settings changes, etc.). */
   broadcast(channel: string, payload: unknown, except?: Electron.WebContents) {
-    for (const win of this.windows) {
-      if (!win.isDestroyed() && win.webContents !== except) win.webContents.send(channel, payload);
+    for (const win of [...this.windows, this.bar]) {
+      if (win && !win.isDestroyed() && win.webContents !== except) win.webContents.send(channel, payload);
+    }
+    if (channel === 'viewer-setting' && payload && typeof payload === 'object') {
+      const patch = payload as { responsive?: boolean; swapCtrlCmd?: boolean };
+      const command: Record<string, unknown> = { cmd: 'set' };
+      if (typeof patch.responsive === 'boolean') command.responsive = patch.responsive;
+      if (typeof patch.swapCtrlCmd === 'boolean') command.swap = patch.swapCtrlCmd;
+      for (const viewer of this.natives) viewer.send(command);
     }
   }
 
   owns(contents: Electron.WebContents): boolean {
-    return this.windows.some((win) => !win.isDestroyed() && win.webContents === contents);
+    return [...this.windows, this.bar].some((win) => !!win && !win.isDestroyed() && win.webContents === contents);
+  }
+
+  /** The session bar asked to go away, or Escape was pressed in a viewer. */
+  hideBar() {
+    if (this.bar && !this.bar.isDestroyed()) this.bar.hide();
+    for (const viewer of this.natives) viewer.send({ cmd: 'bar', open: false });
   }
 
   disconnect(reason = 'user') {
@@ -211,6 +237,8 @@ export class ClientSession {
     for (const win of windows) {
       if (!win.isDestroyed()) win.destroy();
     }
+    this.closeNative();
+    this.opened = null;
     if (this.socket?.readyState === WebSocket.OPEN) {
       try { this.socket.send(JSON.stringify({ t: 'bye' })); } catch { /* closing */ }
     }
@@ -229,6 +257,126 @@ export class ClientSession {
   }
 
   private openViewers(request: ConnectRequest, monitors: LocalMonitor[], session: any) {
+    this.opened = { request, monitors, session };
+    this.endMessage = '';
+    const exe = !request.windowed && !this.nativeFailed ? this.options.nativeViewer?.() ?? null : null;
+    if (exe) this.openNative(exe, request, monitors, session);
+    else this.openWindows(request, monitors, session);
+  }
+
+  private log(line: string) { this.options.log?.(line); }
+
+  private closeNative() {
+    const natives = this.natives;
+    this.natives = [];
+    for (const viewer of natives) viewer.stop();
+    const bar = this.bar;
+    this.bar = null;
+    if (bar && !bar.isDestroyed()) bar.destroy();
+  }
+
+  /** One warp-viewer.exe per monitor. If any of them cannot do its job, the
+   *  session carries on in the built-in viewer windows. */
+  private openNative(exe: string, request: ConnectRequest, monitors: LocalMonitor[], session: any) {
+    const prefs = this.options.getPreferences();
+    const displays: number[] = Array.isArray(session.displays) ? session.displays : [];
+    this.log(`native viewer: ${exe}`);
+    monitors.forEach((monitor, index) => {
+      const displayId = displays[index];
+      if (!displayId) return;
+      const tag = monitor.spec.primary ? 'primary' : `monitor ${index + 1}`;
+      let statsSeen = 0;
+      const viewer = new NativeViewer({
+        host: request.ip,
+        port: Number(session.mediaPort),
+        token: String(session.token),
+        display: displayId,
+        rect: { x: monitor.spec.x, y: monitor.spec.y, width: monitor.spec.w, height: monitor.spec.h },
+        primary: monitor.spec.primary,
+        name: this.hostName,
+        input: !!session.input,
+        responsive: prefs.responsive,
+        swapCtrlCmd: prefs.swapCtrlCmd,
+      }, {
+        onEvent: (event) => {
+          if (!this.natives.includes(viewer)) return;
+          // A line of figures every second would bury the rest of the log.
+          if (event.ev !== 'stats' || statsSeen++ % 10 === 0) this.log(`${tag}: ${JSON.stringify(event)}`);
+          this.onNativeEvent(viewer, event);
+        },
+        onExit: (code, error) => {
+          if (!this.natives.includes(viewer)) return;
+          this.log(`${tag}: exited (${error ?? code})`);
+          if (code === 0 && !error) this.disconnect(this.endMessage || 'user');
+          else this.fallBackToWindows();
+        },
+      });
+      this.natives.push(viewer);
+      viewer.start(exe);
+    });
+    if (!this.natives.length) return;
+
+    const primary = monitors.find((m) => m.spec.primary) ?? monitors[0];
+    const bounds = primary.display.bounds;
+    const width = Math.min(760, bounds.width);
+    const bar = new BrowserWindow({
+      x: Math.round(bounds.x + (bounds.width - width) / 2), y: bounds.y, width, height: 76,
+      show: false, frame: false, transparent: true, resizable: false, movable: false,
+      minimizable: false, maximizable: false, fullscreenable: false, hasShadow: false,
+      // It must never take the keyboard away from the viewer under it.
+      focusable: false, skipTaskbar: true, alwaysOnTop: true, title: 'Warp',
+      webPreferences: this.webPreferences(),
+    });
+    bar.setAlwaysOnTop(true, 'screen-saver');
+    bar.removeMenu();
+    const params = new URLSearchParams({
+      host: request.ip,
+      port: String(session.mediaPort),
+      token: String(session.token),
+      name: this.hostName,
+      audio: prefs.audio ? '1' : '0',
+      mic: prefs.mic && session.mic ? '1' : '0',
+      responsive: prefs.responsive ? '1' : '0',
+      swap: prefs.swapCtrlCmd ? '1' : '0',
+    });
+    void bar.loadFile(path.join(this.options.rendererDir, 'bar.html'), { search: params.toString() });
+    this.bar = bar;
+  }
+
+  private onNativeEvent(viewer: NativeViewer, event: NativeViewerEvent) {
+    const bar = this.bar && !this.bar.isDestroyed() ? this.bar : null;
+    switch (event.ev) {
+      case 'stats':
+        if (viewer.spec.primary) bar?.webContents.send('viewer-stats', event);
+        break;
+      case 'bar':
+        if (bar) { bar.showInactive(); bar.webContents.send('bar-open', true); }
+        else viewer.send({ cmd: 'bar', open: false });
+        break;
+      case 'bar-close':
+        bar?.webContents.send('bar-open', false);
+        break;
+      case 'disconnect':
+        this.disconnect('user');
+        break;
+      case 'end':
+        this.endMessage = String(event.message || '');
+        break;
+    }
+  }
+
+  /** The native viewer is missing a decoder, crashed, or shows nothing: open
+   *  the built-in viewer on the same session instead. */
+  private fallBackToWindows() {
+    const opened = this.opened;
+    if (!opened || this.closing) return;
+    this.nativeFailed = true;
+    this.log('native viewer failed; using the built-in viewer');
+    this.closeNative();
+    this.openWindows(opened.request, opened.monitors, opened.session);
+  }
+
+  private openWindows(request: ConnectRequest, monitors: LocalMonitor[], session: any) {
     const prefs = this.options.getPreferences();
     const displays: number[] = Array.isArray(session.displays) ? session.displays : [];
     monitors.forEach((monitor, index) => {

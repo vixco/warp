@@ -8,15 +8,16 @@
   "author": "Tovix <info@tovix.nl>",
   "scripts": {
     "build:native": "node -e \"process.platform === 'darwin' ? require('child_process').execFileSync('bash', ['scripts/build-native.sh'], { stdio: 'inherit' }) : console.log('skip native engine (macOS only)')\"",
+    "build:viewer": "node scripts/build-viewer.js",
     "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
     "build:ts": "tsc -p tsconfig.main.json && tsc -p tsconfig.renderer.json",
     "test": "npm run build:ts && node --test tests/*.test.cjs",
     "copy:assets": "node scripts/copy-assets.js",
-    "build": "npm run clean && npm run build:ts && npm run copy:assets && npm run build:native",
+    "build": "npm run clean && npm run build:ts && npm run copy:assets && npm run build:native && npm run build:viewer",
     "start": "npm run build && electron .",
     "dev": "npm run build && electron . --dev",
     "dist:mac": "npm run build && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac",
-    "dist:win": "npm run clean && npm run build:ts && npm run copy:assets && electron-builder --win --x64",
+    "dist:win": "npm run clean && npm run build:ts && npm run copy:assets && npm run build:viewer && electron-builder --win --x64",
     "dist": "npm run build && electron-builder --mac --win"
   },
   "dependencies": {
@@ -77,6 +78,15 @@
       }
     },
     "win": {
+      "extraResources": [
+        {
+          "from": "native/bin",
+          "to": "native",
+          "filter": [
+            "warp-viewer.exe"
+          ]
+        }
+      ],
       "target": [
         "nsis",
         "zip"

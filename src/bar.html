@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; script-src 'self' blob:; worker-src blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ws: blob:; media-src 'self' blob:">
+  <title>Warp</title>
+  <style>
+    :root {
+      --ink: #0e0f12; --panel: rgba(21, 23, 28, 0.97); --line: rgba(255, 255, 255, 0.09);
+      --text: #e6e7ea; --muted: #8a8f98; --accent: #7c8cff; --danger: #f0616d;
+      font: 13px/1.4 -apple-system, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; width: 100%; height: 100%; background: transparent; overflow: hidden; user-select: none; }
+    #bar {
+      position: fixed; top: 10px; left: 50%; display: flex; align-items: center; gap: 14px;
+      padding: 7px 7px 7px 16px; border: 1px solid var(--line); border-radius: 12px;
+      background: var(--panel); color: var(--text); white-space: nowrap; cursor: default;
+      box-shadow: 0 8px 22px rgba(0, 0, 0, 0.5), 0 1px 0 rgba(255, 255, 255, 0.05) inset;
+      transform: translate(-50%, -64px); opacity: 0; pointer-events: none;
+      transition: transform 0.26s cubic-bezier(0.2, 0.9, 0.25, 1), opacity 0.18s;
+    }
+    #bar.open { transform: translate(-50%, 0); opacity: 1; pointer-events: auto; }
+    #bar-name { font-weight: 600; }
+    #bar-stats { white-space: pre; color: var(--muted); font-variant-numeric: tabular-nums; min-width: 190px; }
+    #bar .sep { width: 1px; height: 18px; background: var(--line); }
+    #bar button {
+      height: 28px; padding: 0 11px; border: 1px solid var(--line); border-radius: 7px;
+      background: transparent; color: var(--muted); font: inherit; cursor: default;
+      transition: background 0.12s, color 0.12s, border-color 0.12s;
+    }
+    #bar button:hover { background: rgba(255, 255, 255, 0.06); color: var(--text); }
+    #bar button[aria-pressed="true"] { color: var(--text); border-color: rgba(124, 140, 255, 0.55); background: rgba(124, 140, 255, 0.14); }
+    #bar #bar-disconnect { border-color: transparent; background: rgba(240, 97, 109, 0.14); color: #ff8b94; font-weight: 600; }
+    #bar #bar-disconnect:hover { background: var(--danger); color: #fff; }
+    #bar button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    @media (prefers-reduced-motion: reduce) { #bar { transition-duration: 0.01s; } }
+  </style>
+</head>
+<body>
+  <div id="bar" role="toolbar" aria-label="Session">
+    <span id="bar-name"></span>
+    <span id="bar-stats"></span>
+    <span class="sep"></span>
+    <button id="bar-mode" type="button" aria-pressed="false" title="Up to 120 frames per second with the shortest delay, instead of the monitor's full refresh rate">Lowest delay</button>
+    <button id="bar-keys" type="button" aria-pressed="false" title="Ctrl works as Command, the Windows key as Control">Ctrl as ⌘</button>
+    <button id="bar-disconnect" type="button" title="Ctrl+Shift+Q">Disconnect</button>
+  </div>
+  <script type="module" src="bar.js"></script>
+</body>
+</html>

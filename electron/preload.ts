@@ -31,4 +31,9 @@ contextBridge.exposeInMainWorld('warp', {
   viewerDisconnect: () => ipcRenderer.send('viewer-disconnect'),
   viewerSetting: (patch: object) => ipcRenderer.send('viewer-setting', patch),
   onViewerSetting: on('viewer-setting'),
+
+  // The session bar that accompanies the native Windows viewer
+  barHide: () => ipcRenderer.send('bar-hide'),
+  onBarOpen: on('bar-open'),
+  onViewerStats: on('viewer-stats'),
 });

@@ -115,6 +115,18 @@ jobs:
       - run: npm version "$env:APP_VERSION" --no-git-tag-version
       - run: npm run build:ts
       - run: npm run copy:assets
+      # The native viewer (Rust, native/win/viewer). If it does not build, the
+      # release still goes out: the app then shows the picture in its built-in
+      # viewer, and the warning below says so.
+      - name: Build the native viewer
+        id: viewer
+        continue-on-error: true
+        run: npm run build:viewer
+      - name: Note a missing native viewer
+        if: ${{ steps.viewer.outcome != 'success' }}
+        run: |
+          New-Item -ItemType Directory -Force native/bin | Out-Null
+          echo "::warning::warp-viewer.exe was not built; this release uses the built-in viewer on Windows"
       - run: npx electron-builder --win --x64 --publish always
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

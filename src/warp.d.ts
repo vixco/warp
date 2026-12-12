@@ -8,6 +8,7 @@ export interface PublicSettings {
   mic: boolean;
   muteHost: boolean;
   swapCtrlCmd: boolean;
+  nativeViewer: boolean;
   port: number;
 }
 
@@ -82,4 +83,7 @@ export interface WarpApi {
   viewerDisconnect(): void;
   viewerSetting(patch: { responsive?: boolean; swapCtrlCmd?: boolean }): void;
   onViewerSetting(fn: (patch: { responsive?: boolean; swapCtrlCmd?: boolean }) => void): void;
+  barHide(): void;
+  onBarOpen(fn: (open: boolean) => void): void;
+  onViewerStats(fn: (stats: { fps?: number; delay?: number; mbps?: number }) => void): void;
 }

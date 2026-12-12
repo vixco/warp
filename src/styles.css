@@ -236,6 +236,7 @@ input[type="text"]:focus { outline: none; border-color: var(--accent); }
 input[type="range"] { width: 112px; accent-color: var(--accent); }
 
 .switch { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 22px; }
+.switch[hidden] { display: none; }
 .switch span { order: -1; }
 .switch input {
   appearance: none; flex: none; width: 30px; height: 18px; margin: 0; border-radius: 9px;
