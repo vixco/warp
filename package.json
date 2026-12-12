@@ -4,18 +4,19 @@
   "version": "0.1.0",
   "description": "Low-latency remote desktop streaming — host on macOS, play on Windows. Multi-monitor, virtual displays, Parsec-style.",
   "main": "dist/electron/main.js",
-  "license": "LGPL-3.0-or-later",
+  "license": "MIT",
   "author": "Tovix <info@tovix.nl>",
   "scripts": {
     "build:native": "bash scripts/build-native.sh",
+    "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
     "build:ts": "tsc -p tsconfig.main.json && tsc -p tsconfig.renderer.json",
-    "test": "npm run build:ts && tsc -p tsconfig.test.json && node --test tests/*.test.cjs",
+    "test": "npm run build:ts && node --test tests/*.test.cjs",
     "copy:assets": "node scripts/copy-assets.js",
-    "build": "npm run build:ts && npm run copy:assets && npm run build:native",
+    "build": "npm run clean && npm run build:ts && npm run copy:assets && npm run build:native",
     "start": "npm run build && electron .",
     "dev": "npm run build && electron . --dev",
     "dist:mac": "npm run build && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac",
-    "dist:win": "npm run build:ts && npm run copy:assets && electron-builder --win --x64",
+    "dist:win": "npm run clean && npm run build:ts && npm run copy:assets && electron-builder --win --x64",
     "dist": "npm run build && electron-builder --mac --win"
   },
   "dependencies": {
@@ -71,8 +72,8 @@
       ],
       "extendInfo": {
         "NSCameraUsageDescription": "Warp does not use the camera.",
-        "NSMicrophoneUsageDescription": "Warp captures system audio for streaming.",
-        "NSScreenCaptureDescription": "Warp streams your displays to your other devices."
+        "NSMicrophoneUsageDescription": "Warp can pass this computer's microphone on to the Mac you connect to.",
+        "NSScreenCaptureDescription": "Warp shows this Mac's screens and plays its sound on the computer you connect from."
       }
     },
     "win": {

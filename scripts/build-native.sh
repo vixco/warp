@@ -1,26 +1,21 @@
 #!/bin/bash
-# Builds the native macOS helpers. No-op on other platforms.
-set -e
+# Builds the native macOS host engine (capture, encode, input, virtual displays).
+set -euo pipefail
 cd "$(dirname "$0")/.."
 
-if [ "$(uname)" != "Darwin" ]; then
-  echo "build-native: not macOS, skipping native helpers"
+if [[ "$(uname)" != "Darwin" ]]; then
+  echo "skip native engine (macOS only)"
   exit 0
 fi
 
 mkdir -p native/bin
+ARCH="$(uname -m)"
 
-clang -fobjc-arc -O2 \
-  -framework Foundation -framework CoreGraphics \
-  -framework ApplicationServices \
-  -o native/bin/warp-input native/mac/warp-input.m
+echo "building warp-host ($ARCH)"
+swiftc -O -swift-version 5 \
+  -target "${ARCH}-apple-macos13.0" \
+  -import-objc-header native/mac/engine/Private.h \
+  native/mac/engine/*.swift \
+  -o native/bin/warp-host
 
-clang -fobjc-arc -O2 \
-  -framework Foundation -framework CoreGraphics \
-  -o native/bin/warp-vdisplay native/mac/warp-vdisplay.m
-
-clang -fobjc-arc -O2 \
-  -framework Cocoa -framework CoreGraphics \
-  -o native/bin/warp-cursor native/mac/warp-cursor.m
-
-echo "build-native: ok -> native/bin/{warp-input,warp-vdisplay,warp-cursor}"
+echo "native engine built -> native/bin"

@@ -8,41 +8,37 @@ shared networks, and should not be exposed directly to the public internet.
 
 Concretely, when you host with Warp:
 
-- Anyone who can reach the host's port (default `9750`) **and** knows the pairing
-  code — or is a previously paired client — can control the host's mouse,
-  keyboard and clipboard and view its screens.
-- Signaling runs over plaintext WebSocket (`ws://`) on the LAN. The WebRTC
-  media/data path itself is encrypted (DTLS-SRTP), but the pairing handshake and
-  SDP are not. **Treat your LAN as the trust boundary.**
+- Anyone who can reach the host's ports (default `9750` and `9752`) **and**
+  knows the pairing code, or holds the key of a previously paired device, can
+  view the host's screens and control its mouse, keyboard and clipboard.
+- Nothing is encrypted in transit. Pairing, the picture, sound, input and the
+  clipboard travel over plain WebSocket (`ws://`). **Treat your LAN as the
+  trust boundary.**
 
 For access across the internet, tunnel Warp over a VPN (e.g.
-WireGuard/Tailscale) rather than forwarding the port to the open internet.
+WireGuard/Tailscale) rather than forwarding the ports to the open internet.
 
 ## What is hardened
 
-- **Pairing brute-force protection.** Wrong codes are rate-limited per source
-  address with an escalating lockout, so the 6-digit code space can't be swept
-  over the network.
-- **Constant-time code comparison**, so a code can't be recovered from response
-  timing.
-- **Unguessable client identity.** The persistent per-client id — which lets a
-  paired client skip the code on later connects — is generated with a CSPRNG.
+- **Pairing brute-force protection.** Five wrong codes from one address lock
+  that address out for a minute, so the 6-digit code space can't be swept over
+  the network.
+- **Constant-time comparison** of codes and device keys.
+- **Per-device keys.** After pairing, each device holds its own random key
+  (CSPRNG). A device can be removed again under *Paired devices* on the host.
+- **Session tokens.** The picture and input sockets only accept a random token
+  that the control connection handed out for that session.
 - **Electron hardening.** Renderers run with `contextIsolation: true`,
   `nodeIntegration: false`, a `contextBridge` preload, no `webview` tag, and a
   Content-Security-Policy; no remote content is ever loaded.
-- **Defensive input parsing.** The native input helper validates event type,
-  key-code and button ranges and bounds its text buffers.
+- **Defensive input parsing.** The engine validates message types, key codes,
+  button numbers and coordinates before injecting anything.
 
 ## Known limitations
 
-- Signaling transport is not yet TLS (`wss://`) — planned. Until then, the LAN
-  is the trust boundary (see above).
-- Paired clients stay trusted until you reset the host's pairing settings; there
-  is not yet a per-device revoke UI. To revoke all clients, clear
-  `trustedClients` in the app's `settings.json` (in the app's userData
-  directory) or change the pairing code.
-- LAN discovery is an unauthenticated UDP broadcast (host name, IP and display
-  count are visible to anyone on the LAN); this is inherent to zero-config
+- No transport encryption (see above).
+- LAN discovery is an unauthenticated UDP broadcast (host name, address and
+  version are visible to anyone on the LAN); this is inherent to zero-config
   discovery.
 
 ## Reporting a vulnerability

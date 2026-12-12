@@ -18,6 +18,7 @@ export interface DiscoveredHost {
   displays: number;
   mac: string;      // first wake address, retained for older clients
   macs: string[];   // all plausible physical/current interface addresses
+  protocol: number; // control protocol the host speaks
   lastSeen: number;
 }
 
@@ -47,6 +48,7 @@ export class Discovery {
           displays: Number(msg.displays) || 1,
           mac: String(msg.mac || ''),
           macs: normalizeMacList(Array.isArray(msg.macs) ? msg.macs : [msg.mac]),
+          protocol: Number(msg.v) || 1,
           lastSeen: Date.now(),
         };
         const prev = this.hosts.get(host.hostId);

@@ -1,283 +1,77 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
+  <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy"
-        content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; media-src 'self' blob: mediastream:;" />
-  <title>Warp Viewer</title>
+        content="default-src 'self'; script-src 'self' blob:; worker-src blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ws: blob:; media-src 'self' blob:">
+  <title>Warp</title>
   <style>
-    * { margin: 0; padding: 0; box-sizing: border-box; }
-    /* The real macOS cursor is captured into the video stream, so the local
-       OS cursor is hidden over the picture — only the overlay/menu reveal it. */
-    html, body { height: 100%; background: #000; overflow: hidden; cursor: none; }
-    body.show-cursor { cursor: default; }
+    :root {
+      --ink: #0e0f12; --panel: rgba(21, 23, 28, 0.92); --line: rgba(255, 255, 255, 0.09);
+      --text: #e6e7ea; --muted: #8a8f98; --accent: #7c8cff; --danger: #f0616d;
+      font: 13px/1.4 -apple-system, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; width: 100%; height: 100%; background: #000; overflow: hidden; user-select: none; }
+    #screen { position: fixed; inset: 0; width: 100%; height: 100%; display: block; outline: none; touch-action: none; }
 
-    video {
-      width: 100vw; height: 100vh;
-      object-fit: contain;
-      background: #000;
-      display: block;
+    #status {
+      position: fixed; inset: 0; display: grid; place-items: center;
+      background: #000; color: var(--muted); font-size: 14px; letter-spacing: 0.01em;
     }
+    #status[hidden] { display: none; }
+    #status-text::before {
+      content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 10px; border-radius: 50%;
+      background: var(--accent); vertical-align: 1px; animation: pulse 1.2s ease-in-out infinite;
+    }
+    @keyframes pulse { 50% { opacity: 0.25; } }
 
-    /* Locally-rendered host cursor: GPU-composited, above the video, never
-       intercepts input, positioned each frame from JS via transform. */
-    #cursor {
-      position: fixed; left: 0; top: 0;
-      pointer-events: none;
-      display: none;
-      will-change: transform;
-      image-rendering: -webkit-optimize-contrast;
-      z-index: 8;
+    /* Fills while the pointer rests against the top edge. */
+    #dwell {
+      position: fixed; top: 0; left: 50%; width: 132px; height: 2px; margin-left: -66px;
+      background: var(--accent); border-radius: 0 0 2px 2px;
+      transform: scaleX(0); transform-origin: center; opacity: 0; pointer-events: none;
     }
+    #dwell.run { opacity: 1; transform: scaleX(1); transition: transform 2s linear, opacity 0.2s; }
 
-    /* status / reconnect layer */
-    .status {
-      position: fixed; inset: 0;
-      display: flex; flex-direction: column;
-      align-items: center; justify-content: center;
-      gap: 14px;
-      color: #e7ecf4;
-      font-family: -apple-system, "Segoe UI", system-ui, sans-serif;
-      background: #10141c;
-      z-index: 5;
+    #bar {
+      position: fixed; top: 10px; left: 50%; display: flex; align-items: center; gap: 14px;
+      padding: 7px 7px 7px 16px; border: 1px solid var(--line); border-radius: 12px;
+      background: var(--panel); color: var(--text); white-space: nowrap; cursor: default;
+      backdrop-filter: blur(18px) saturate(140%);
+      box-shadow: 0 18px 50px rgba(0, 0, 0, 0.55), 0 1px 0 rgba(255, 255, 255, 0.05) inset;
+      transform: translate(-50%, -64px); opacity: 0; pointer-events: none;
+      transition: transform 0.26s cubic-bezier(0.2, 0.9, 0.25, 1), opacity 0.18s;
     }
-    .status.hidden { display: none; }
-    /* Brief reconnects: don't paint the opaque panel — let the last decoded
-       frame stay frozen behind a small pill so a WiFi hiccup doesn't flash black. */
-    .status.reconnecting { background: transparent; }
-    .status.reconnecting .msg {
-      background: rgba(16, 20, 28, 0.82);
-      padding: 7px 16px; border-radius: 999px;
-      -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+    #bar.open { transform: translate(-50%, 0); opacity: 1; pointer-events: auto; }
+    #bar-name { font-weight: 600; }
+    #bar-stats { white-space: pre; color: var(--muted); font-variant-numeric: tabular-nums; min-width: 190px; }
+    #bar .sep { width: 1px; height: 18px; background: var(--line); }
+    #bar button {
+      height: 28px; padding: 0 11px; border: 1px solid var(--line); border-radius: 7px;
+      background: transparent; color: var(--muted); font: inherit; cursor: default;
+      transition: background 0.12s, color 0.12s, border-color 0.12s;
     }
-    .status .spinner {
-      width: 34px; height: 34px;
-      border: 3px solid #263042;
-      border-top-color: #4f7cff;
-      border-radius: 50%;
-      animation: spin 0.9s linear infinite;
-    }
-    @keyframes spin { to { transform: rotate(360deg); } }
-    .status .msg { font-size: 15px; color: #8b96a8; }
-    .status button {
-      background: #4f7cff; color: #fff; border: none;
-      font: inherit; font-weight: 600;
-      padding: 9px 20px; border-radius: 8px; cursor: pointer;
-    }
-
-    /* hover overlay pill */
-    .overlay {
-      position: fixed;
-      top: 10px; left: 50%;
-      transform: translate(-50%, -160%);
-      display: flex; align-items: center; gap: 10px;
-      background: rgba(16, 20, 28, 0.94);
-      border: 1px solid #263042;
-      border-radius: 999px;
-      padding: 6px 8px 6px 16px;
-      color: #e7ecf4;
-      font-family: -apple-system, "Segoe UI", system-ui, sans-serif;
-      font-size: 12.5px;
-      transition: transform 0.16s ease, opacity 0.16s ease;
-      opacity: 0;
-      z-index: 10;
-      box-shadow: 0 8px 30px rgba(0,0,0,0.45);
-    }
-    /* .show is driven from JS the instant the pointer nears the top edge, so the
-       bar appears immediately instead of needing the cursor parked on a thin
-       hover strip. :hover keeps it up while the pointer is on the bar itself. */
-    .overlay.show, .overlay:hover {
-      transform: translate(-50%, 0);
-      opacity: 1;
-    }
-    .overlay .label { font-weight: 600; }
-    .overlay .stats { color: #8b96a8; font-variant-numeric: tabular-nums; }
-    .overlay .sep { width: 1px; align-self: stretch; background: #263042; margin: 2px 0; }
-    .overlay button {
-      background: transparent; border: none; color: #b7c0d0;
-      font: inherit; cursor: pointer; padding: 5px 8px; border-radius: 999px;
-      line-height: 1; display: inline-flex; align-items: center; gap: 5px;
-    }
-    .overlay button:hover { color: #fff; background: rgba(255,255,255,0.08); }
-    .overlay button.settings { color: #e7ecf4; font-weight: 600; }
-    .overlay button.settings:hover { background: #4f7cff; color: #fff; }
-    .overlay .disconnect:hover { background: #b91c1c; color: #fff; }
-    .hotzone {
-      position: fixed; top: 0; left: 0; width: 100vw; height: 8px;
-      z-index: 9;
-    }
-
-    /* in-stream menu */
-    .menu {
-      position: fixed;
-      top: 50%; left: 50%;
-      transform: translate(-50%, -50%);
-      width: 360px;
-      background: rgba(16, 20, 28, 0.97);
-      border: 1px solid #263042;
-      border-radius: 14px;
-      padding: 22px;
-      color: #e7ecf4;
-      font-family: -apple-system, "Segoe UI", system-ui, sans-serif;
-      font-size: 13.5px;
-      z-index: 20;
-      box-shadow: 0 20px 60px rgba(0,0,0,0.55);
-    }
-    .menu.hidden { display: none; }
-    .menu-title { font-size: 16px; font-weight: 700; margin-bottom: 4px; }
-    .menu-stats { color: #8b96a8; font-size: 12px; margin-bottom: 16px;
-                  font-variant-numeric: tabular-nums; }
-    .menu-row { display: flex; align-items: center; justify-content: space-between;
-                margin-bottom: 10px; }
-    .menu-row label { color: #8b96a8; }
-    .menu-row select {
-      background: #0c1018; color: #e7ecf4;
-      border: 1px solid #263042; border-radius: 7px;
-      font: inherit; padding: 6px 10px; outline: none; min-width: 150px;
-    }
-    .menu-actions { display: flex; gap: 8px; margin-top: 16px; }
-    .menu-actions button {
-      flex: 1;
-      background: #1e2634; color: #e7ecf4;
-      border: 1px solid #263042; border-radius: 8px;
-      font: inherit; font-weight: 600;
-      padding: 8px 0; cursor: pointer;
-    }
-    .menu-actions button:hover { border-color: #4f7cff; }
-    .menu-actions button.danger { background: #b91c1c; border-color: #b91c1c; }
-    .menu-actions button.danger:hover { background: #dc2626; }
-    .menu-hint { color: #566074; font-size: 11px; margin-top: 14px; text-align: center; }
-
-    /* transient bottom toast (file transfer / clipboard feedback) */
-    #notify {
-      position: fixed; left: 50%; bottom: 28px;
-      transform: translate(-50%, 20px);
-      background: rgba(16, 20, 28, 0.94);
-      border: 1px solid #263042; border-radius: 999px;
-      color: #e7ecf4; font-family: -apple-system, "Segoe UI", system-ui, sans-serif;
-      font-size: 13px; padding: 8px 16px;
-      opacity: 0; pointer-events: none; z-index: 30;
-      transition: opacity 0.18s ease, transform 0.18s ease;
-    }
-    #notify.show { opacity: 1; transform: translate(-50%, 0); }
+    #bar button:hover { background: rgba(255, 255, 255, 0.06); color: var(--text); }
+    #bar button[aria-pressed="true"] { color: var(--text); border-color: rgba(124, 140, 255, 0.55); background: rgba(124, 140, 255, 0.14); }
+    #bar #bar-disconnect { border-color: transparent; background: rgba(240, 97, 109, 0.14); color: #ff8b94; font-weight: 600; }
+    #bar #bar-disconnect:hover { background: var(--danger); color: #fff; }
+    #bar button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    @media (prefers-reduced-motion: reduce) { #bar, #dwell.run { transition-duration: 0.01s; } }
   </style>
 </head>
 <body>
-  <video id="video" autoplay muted playsinline></video>
-  <!-- Locally-rendered host cursor (shown only when the host suppresses the
-       video cursor); positioned via JS transform each animation frame. -->
-  <img id="cursor" alt="" />
-
-  <div class="hotzone"></div>
-  <div class="overlay" id="overlay">
-    <span class="label" id="ovLabel">Warp</span>
-    <span class="stats" id="ovStats">—</span>
+  <canvas id="screen" tabindex="0"></canvas>
+  <div id="status"><span id="status-text">Connecting…</span></div>
+  <div id="dwell"></div>
+  <div id="bar" role="toolbar" aria-label="Session">
+    <span id="bar-name"></span>
+    <span id="bar-stats"></span>
     <span class="sep"></span>
-    <button class="settings" id="ovSettings" title="Stream settings (Ctrl+Shift+M)">⚙ Settings</button>
-    <button id="ovFullscreen" title="Toggle fullscreen (Ctrl+Shift+F)">⛶</button>
-    <button class="disconnect" id="ovDisconnect" title="Disconnect (Ctrl+Shift+Q)">✕</button>
+    <button id="bar-mode" type="button" aria-pressed="false" title="About 100 frames per second with the shortest delay, instead of the monitor's full refresh rate">Lowest delay</button>
+    <button id="bar-keys" type="button" aria-pressed="false" title="Ctrl works as Command, the Windows key as Control">Ctrl as ⌘</button>
+    <button id="bar-disconnect" type="button" title="Ctrl+Shift+Q">Disconnect</button>
   </div>
-
-  <!-- in-stream menu (Ctrl+Shift+M) -->
-  <div class="menu hidden" id="menu">
-    <div class="menu-title">⚡ <span id="menuLabel">Warp</span></div>
-    <div class="menu-stats" id="menuStats">—</div>
-    <!-- live diagnostics: rolling bitrate / fps / rtt over the last ~2 min -->
-    <canvas id="diagGraph" width="316" height="66"
-            style="width:100%;height:66px;display:block;margin:0 0 6px;
-                   background:#0c1018;border:1px solid #263042;border-radius:8px"></canvas>
-    <div class="menu-stats" style="margin-bottom:14px;display:flex;gap:14px">
-      <span style="color:#4f7cff">■ Mbps</span>
-      <span style="color:#39d98a">■ fps</span>
-      <span style="color:#ffb020">■ rtt</span>
-    </div>
-    <div class="menu-row">
-      <label>Max bitrate</label>
-      <select id="menuBitrate">
-        <option value="25">25 Mbps</option>
-        <option value="50">50 Mbps</option>
-        <option value="100">100 Mbps</option>
-        <option value="150">150 Mbps</option>
-        <option value="300">300 Mbps</option>
-        <option value="400">400 Mbps</option>
-        <option value="600">600 Mbps</option>
-      </select>
-    </div>
-    <div class="menu-row">
-      <label>Frame rate</label>
-      <select id="menuFps">
-        <option value="30">30 fps</option>
-        <option value="60">60 fps</option>
-        <option value="90">90 fps</option>
-        <option value="120">120 fps</option>
-        <option value="144">144 fps</option>
-        <option value="165">165 fps</option>
-        <option value="240">240 fps</option>
-      </select>
-    </div>
-    <div class="menu-row">
-      <label>Resolution</label>
-      <select id="menuRes">
-        <option value="2160">Auto — up to 4K (recommended)</option>
-        <option value="0">Native — sharpest, heaviest</option>
-        <option value="1440">1440p</option>
-        <option value="1080">1080p</option>
-        <option value="720">720p — lowest latency</option>
-      </select>
-    </div>
-    <div class="menu-row">
-      <label>Picture</label>
-      <select id="menuMode">
-        <option value="sharp">Sharp text</option>
-        <option value="smooth">Smooth motion</option>
-      </select>
-    </div>
-    <div class="menu-row">
-      <label>Codec (encoder)</label>
-      <select id="menuCodec">
-        <option value="h264">H.264 — lowest latency</option>
-        <option value="vp9">VP9 — balanced</option>
-        <option value="av1">AV1 — best quality (heavier)</option>
-      </select>
-    </div>
-    <div class="menu-row">
-      <label>Keyboard</label>
-      <select id="menuKbd">
-        <option value="swap">Ctrl acts as ⌘ (Windows shortcuts)</option>
-        <option value="native">Native (Ctrl = Control)</option>
-      </select>
-    </div>
-    <div class="menu-row">
-      <label>System keys</label>
-      <select id="menuSysKeys">
-        <option value="on">Send Win &amp; Alt+Tab to host</option>
-        <option value="off">Keep on this PC</option>
-      </select>
-    </div>
-    <div class="menu-row" id="rowSpeakers">
-      <label>Speakers</label>
-      <select id="menuSpeakers"></select>
-    </div>
-    <div class="menu-row" id="rowMic">
-      <label>Microphone</label>
-      <select id="menuMic"></select>
-    </div>
-    <div class="menu-actions">
-      <button id="menuFullscreen">⛶ Fullscreen</button>
-      <button id="menuResume">Resume</button>
-      <button id="menuDisconnect" class="danger">Disconnect</button>
-    </div>
-    <div class="menu-hint">Changes apply live · Ctrl+Shift+M menu · Ctrl+Shift+F fullscreen · Ctrl+Shift+Q disconnect</div>
-  </div>
-
-  <div class="status" id="status">
-    <div class="spinner" id="statusSpinner"></div>
-    <div class="msg" id="statusMsg">Connecting…</div>
-    <button id="statusRetry" style="display:none">Reconnect</button>
-  </div>
-
-  <div id="notify"></div>
-
   <script type="module" src="viewer.js"></script>
 </body>
 </html>
