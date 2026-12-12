@@ -49,7 +49,7 @@ server.listen(workerData.port, '0.0.0.0', () => parentPort.postMessage({ ok: tru
 /** What the engine reports (among it a line every five seconds on how each
  *  screen's link is doing), kept so a session that felt slow can be looked
  *  into afterwards: ~/Library/Logs/Warp/host.log. */
-function hostLog(line: string) {
+export function hostLog(line: string) {
   try {
     const file = path.join(app.getPath('logs'), 'host.log');
     let size = 0;

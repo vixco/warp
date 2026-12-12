@@ -302,7 +302,7 @@ function renderSettings() {
     ? 'Up to 120 frames per second, with the shortest delay between your hand and the screen.'
     : 'Up to 240 frames per second, matching each monitor. Adds about two milliseconds in fast motion.';
   $<HTMLInputElement>('quality').value = String(settings.quality);
-  for (const id of ['audio', 'muteHost', 'mic', 'swapCtrlCmd', 'nativeViewer', 'launchAtLogin'] as const) {
+  for (const id of ['audio', 'muteHost', 'mic', 'swapCtrlCmd', 'nativeViewer', 'steadyWifi', 'launchAtLogin'] as const) {
     $<HTMLInputElement>(id).checked = settings[id];
   }
   $<HTMLInputElement>('muteHost').disabled = !settings.audio;
@@ -318,7 +318,7 @@ function wireSettings() {
     if (value) void save({ responsive: value === 'responsive' });
   });
   $('quality').addEventListener('change', () => void save({ quality: Number($<HTMLInputElement>('quality').value) }));
-  for (const id of ['audio', 'muteHost', 'mic', 'swapCtrlCmd', 'nativeViewer', 'launchAtLogin'] as const) {
+  for (const id of ['audio', 'muteHost', 'mic', 'swapCtrlCmd', 'nativeViewer', 'steadyWifi', 'launchAtLogin'] as const) {
     $(id).addEventListener('change', () => void save({ [id]: $<HTMLInputElement>(id).checked }));
   }
 }
@@ -383,6 +383,8 @@ async function main() {
   document.body.classList.toggle('mac', state.platform === 'darwin');
   // Only a Windows computer has the native viewer to choose.
   $('nativeViewer-row').hidden = state.platform !== 'win32';
+  // Only a Mac has the AirDrop link that disturbs its Wi-Fi.
+  $('steadyWifi-row').hidden = state.platform !== 'darwin';
   $('device').textContent = state.deviceName;
   $('version').textContent = `Warp ${state.version}`;
 

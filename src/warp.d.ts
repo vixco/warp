@@ -9,6 +9,7 @@ export interface PublicSettings {
   muteHost: boolean;
   swapCtrlCmd: boolean;
   nativeViewer: boolean;
+  steadyWifi: boolean;
   port: number;
 }
 

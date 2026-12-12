@@ -11,13 +11,14 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { Discovery, DiscoveredHost, primaryLanIp, sendWakeOnLan, wakeMacAddresses } from './discovery';
-import { HostEngine } from './engine';
+import { HostEngine, hostLog } from './engine';
 import {
   ControlHost, PROTOCOL, TrustedClient, generatePairingCode, mediaPortFor,
 } from './control';
 import { ClientSession, ConnectRequest, localMonitors } from './client';
 import { ClipboardSync } from './clipboard-sync';
 import { nativeViewerPath } from './native-viewer';
+import { SteadyWifi } from './steady-wifi';
 
 const RENDERER = path.join(__dirname, '..', 'renderer');
 const RELEASES_URL = 'https://github.com/vixco/warp/releases/latest';
@@ -73,6 +74,8 @@ interface Settings {
   swapCtrlCmd: boolean;
   /** Windows: show the picture with warp-viewer.exe instead of a browser window. */
   nativeViewer: boolean;
+  /** Mac: pause the AirDrop/AirPlay link while a client is connected. */
+  steadyWifi: boolean;
   mainWindowBounds?: { x: number; y: number; width: number; height: number };
 }
 
@@ -103,6 +106,7 @@ function loadSettings(): Settings {
     muteHost: saved.muteHost !== false,
     swapCtrlCmd: saved.swapCtrlCmd !== false,
     nativeViewer: saved.nativeViewer !== false,
+    steadyWifi: saved.steadyWifi === true,
     mainWindowBounds: isRecord(saved.mainWindowBounds) ? saved.mainWindowBounds as any : undefined,
   };
 }
@@ -172,6 +176,17 @@ function hostState() {
 function pushHostState() {
   toMain('host-state', hostState());
   refreshTrayMenu();
+  syncSteadyWifi();
+}
+
+// While a client is connected, the Mac's Wi-Fi is kept to the network alone
+// (see steady-wifi.ts), if the user has turned that on.
+const steadyWifi = new SteadyWifi((line) => hostLog(line), undefined, undefined, undefined,
+  path.join(app.getPath('userData'), 'airdrop-paused'));
+function syncSteadyWifi() {
+  const wanted = settings.steadyWifi && !!hostClient;
+  if (wanted && !steadyWifi.holding) steadyWifi.start();
+  else if (!wanted && steadyWifi.holding) void steadyWifi.stop();
 }
 
 async function refreshPermissions() {
@@ -567,6 +582,7 @@ function publicSettings() {
     muteHost: settings.muteHost,
     swapCtrlCmd: settings.swapCtrlCmd,
     nativeViewer: settings.nativeViewer,
+    steadyWifi: settings.steadyWifi && steadyWifi.allowed,
     port: settings.port,
   };
 }
@@ -584,12 +600,18 @@ function wireIpc() {
     monitors: localMonitors().map((m) => m.spec),
   }));
 
-  ipcMain.handle('set-settings', (_e, patch: Record<string, unknown>) => {
+  ipcMain.handle('set-settings', async (_e, patch: Record<string, unknown>) => {
     const bool = (key: keyof Settings) => {
       if (typeof patch[key] === 'boolean') (settings as any)[key] = patch[key];
     };
     bool('launchAtLogin'); bool('responsive'); bool('audio'); bool('mic'); bool('muteHost'); bool('swapCtrlCmd'); bool('nativeViewer');
     if (typeof patch.quality === 'number') settings.quality = Math.min(2, Math.max(0.5, patch.quality));
+    if (typeof patch.steadyWifi === 'boolean') {
+      // Turning it on asks macOS for the one-time permission; without it the
+      // switch goes back.
+      settings.steadyWifi = patch.steadyWifi && (await steadyWifi.allow()).ok;
+      syncSteadyWifi();
+    }
     saveSettings();
     applyLoginItemSettings();
     refreshTrayMenu();
@@ -683,6 +705,7 @@ if (!app.requestSingleInstanceLock()) {
     if (!isMac) Menu.setApplicationMenu(null);
 
     wireIpc();
+    void steadyWifi.recover();
     pruneUpdateLeftovers();
     discovery.start();
     discovery.onHostsChanged = (_hosts: DiscoveredHost[]) => pushHosts();
@@ -730,6 +753,7 @@ if (!app.requestSingleInstanceLock()) {
 
   app.on('before-quit', () => {
     isQuitting = true;
+    steadyWifi.stopNow();
     pendingInstall = false;
     session.disconnect('quit');
     stopHosting(false);
