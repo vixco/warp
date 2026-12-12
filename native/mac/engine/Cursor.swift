@@ -49,22 +49,32 @@ final class CursorTracker {
         onChange?(message)
     }
 
+    /// The shape always travels, also while the Mac says the pointer is
+    /// hidden: the client decides how long to honour that (it shows the pointer
+    /// again the moment the user's own mouse moves, since the Mac does not
+    /// always notice movement that was injected rather than made by hand).
     private func snapshot(visible: Bool) -> [String: Any] {
-        if !visible { return ["t": "cur", "hidden": 1] }
-        guard let cursor = NSCursor.currentSystem, let png = encode(cursor) else {
-            failures += 1
-            if failures >= 20 && available {
-                available = false
-                onAvailabilityChange?(false)
+        var message: [String: Any]
+        if let cursor = NSCursor.currentSystem, let png = encode(cursor) {
+            failures = 0
+            if !available {
+                available = true
+                onAvailabilityChange?(true)
             }
-            return current ?? ["t": "cur", "fallback": 1]
+            message = png
+        } else {
+            if visible {
+                failures += 1
+                if failures >= 20 && available {
+                    available = false
+                    onAvailabilityChange?(false)
+                }
+            }
+            message = current ?? ["t": "cur", "fallback": 1]
+            message["hidden"] = nil
         }
-        failures = 0
-        if !available {
-            available = true
-            onAvailabilityChange?(true)
-        }
-        return png
+        if !visible { message["hidden"] = 1 }
+        return message
     }
 
     private func encode(_ cursor: NSCursor) -> [String: Any]? {

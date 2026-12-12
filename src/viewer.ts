@@ -5,6 +5,7 @@
 // computer's own cursor (wearing the Mac's cursor image), so it never lags.
 
 import { CODE_TO_MAC } from './keymap.js';
+import { startAudio, type AudioStats } from './audio.js';
 import type { WarpApi } from './warp';
 
 declare global {
@@ -55,6 +56,8 @@ let firstFrameShown = false;
 let closed = false;
 let reconnects = 0;
 let cursorInVideo = false;
+let stopAudio: (() => void) | null = null;
+let audioStats: AudioStats | null = null;
 let clockOffset: number | null = null; // host clock minus ours, in ms
 const inFlight = new Map<number, number>(); // frame timestamp -> sequence number
 
@@ -235,12 +238,14 @@ function restart() {
 function fail(message: string) {
   if (closed) return;
   closed = true;
+  stopAudio?.();
   setStatus(message);
   setTimeout(() => window.warp.viewerDisconnect(), 1800);
 }
 
 function disconnect() {
   closed = true;
+  stopAudio?.();
   send({ t: 'reset' });
   window.warp.viewerDisconnect();
 }
@@ -254,7 +259,8 @@ setInterval(() => {
   updateBarStats();
   if (config.windowed) {
     console.log(`stats display=${config.display} ${canvas.width}x${canvas.height} ${codec} fps=${stats.fps} ` +
-      `delay=${stats.delay.toFixed(1)}ms mbps=${stats.mbps.toFixed(1)} rtt=${stats.rtt.toFixed(1)}ms queue=${decoder?.decodeQueueSize}`);
+      `delay=${stats.delay.toFixed(1)}ms mbps=${stats.mbps.toFixed(1)} rtt=${stats.rtt.toFixed(1)}ms queue=${decoder?.decodeQueueSize}` +
+      (audioStats ? ` audio=${(audioStats.waiting / 48).toFixed(0)}/${(audioStats.target / 48).toFixed(0)}ms dry=${audioStats.underruns} skip=${audioStats.skips}` : ''));
   }
 }, 1000);
 
@@ -264,14 +270,42 @@ setInterval(() => {
 
 const cursorCache = new Map<string, string>();
 let cursorCss = 'default';
+let cursorLoad = 0;
+// The Mac hides its pointer while typing and during films, and expects hand
+// movement to bring it back. It does not always notice ours, so the pointer
+// here is only ever hidden until this computer's own mouse moves.
+let hostHidden = false;
+let pointerHidden = false;
+const pointerAt = { x: 0, y: 0 };
+const hiddenAt = { x: 0, y: 0 };
 
 function applyCursor() {
-  canvas.style.cursor = cursorInVideo || !config.input ? (cursorInVideo ? 'none' : 'default') : cursorCss;
+  if (cursorInVideo) canvas.style.cursor = 'none';
+  else if (!config.input) canvas.style.cursor = 'default';
+  else canvas.style.cursor = pointerHidden ? 'none' : cursorCss;
+}
+
+function revealPointer() {
+  if (!pointerHidden) return;
+  pointerHidden = false;
+  applyCursor();
 }
 
 function setCursor(m: any) {
-  if (m.hidden) { cursorCss = 'none'; applyCursor(); return; }
+  const hidden = !!m.hidden;
+  if (hidden && !hostHidden) {
+    pointerHidden = true;
+    hiddenAt.x = pointerAt.x;
+    hiddenAt.y = pointerAt.y;
+  } else if (!hidden) {
+    pointerHidden = false;
+  }
+  hostHidden = hidden;
+  applyCursor();
   if (typeof m.png !== 'string') return;
+
+  // A shape that finishes loading late must not replace a newer one.
+  const load = ++cursorLoad;
   const cached = cursorCache.get(m.png);
   if (cached) { cursorCss = cached; applyCursor(); return; }
 
@@ -294,6 +328,7 @@ function setCursor(m: any) {
       : `-webkit-image-set(url(${url}) ${dpr}x) ${hx} ${hy}, default`;
     if (cursorCache.size > 64) cursorCache.clear();
     cursorCache.set(m.png, css);
+    if (load !== cursorLoad) return;
     cursorCss = css;
     applyCursor();
   };
@@ -332,6 +367,9 @@ function flushMove() {
 }
 
 function onPointerMove(event: PointerEvent) {
+  pointerAt.x = event.clientX;
+  pointerAt.y = event.clientY;
+  if (pointerHidden && Math.abs(pointerAt.x - hiddenAt.x) + Math.abs(pointerAt.y - hiddenAt.y) > 3) revealPointer();
   pendingMove = position(event);
   const wait = MOVE_INTERVAL_MS - (performance.now() - lastMoveSent);
   if (wait <= 0) flushMove();
@@ -345,6 +383,7 @@ canvas.addEventListener('pointermove', trackTopEdge);
 
 canvas.addEventListener('pointerdown', (event) => {
   event.preventDefault();
+  revealPointer();
   try { canvas.setPointerCapture(event.pointerId); } catch { /* unsupported */ }
   if (moveTimer !== null) { clearTimeout(moveTimer); moveTimer = null; }
   pendingMove = null;
@@ -527,113 +566,19 @@ window.warp.onViewerSetting((patch: { responsive?: boolean; swapCtrlCmd?: boolea
 });
 
 // ---------------------------------------------------------------------------
-// Sound: the Mac's audio arrives as plain PCM and is played through a small
-// buffer; this computer's microphone goes back the same way.
-
-const PLAYER_WORKLET = `
-class WarpPlayer extends AudioWorkletProcessor {
-  constructor() {
-    super();
-    this.size = 48000; this.left = new Float32Array(this.size); this.right = new Float32Array(this.size);
-    this.read = 0; this.write = 0; this.count = 0; this.primed = false;
-    this.port.onmessage = (e) => {
-      const pcm = new Int16Array(e.data); const frames = pcm.length >> 1;
-      // More than 120 ms waiting: drop the oldest audio rather than play late.
-      if (this.count + frames > 5760) { const drop = this.count + frames - 2880; this.read = (this.read + drop) % this.size; this.count -= drop; }
-      for (let i = 0; i < frames; i++) {
-        this.left[this.write] = pcm[i * 2] / 32768; this.right[this.write] = pcm[i * 2 + 1] / 32768;
-        this.write = (this.write + 1) % this.size;
-      }
-      this.count += frames;
-    };
-  }
-  process(_inputs, outputs) {
-    const out = outputs[0]; const n = out[0].length;
-    if (!this.primed) { if (this.count < 1440) return true; this.primed = true; }
-    if (this.count < n) { this.primed = false; return true; }
-    for (let i = 0; i < n; i++) {
-      out[0][i] = this.left[this.read]; if (out[1]) out[1][i] = this.right[this.read];
-      this.read = (this.read + 1) % this.size;
-    }
-    this.count -= n;
-    return true;
-  }
-}
-registerProcessor('warp-player', WarpPlayer);
-class WarpMic extends AudioWorkletProcessor {
-  constructor() { super(); this.buffer = new Int16Array(480); this.fill = 0; }
-  process(inputs) {
-    const input = inputs[0] && inputs[0][0];
-    if (!input) return true;
-    for (let i = 0; i < input.length; i++) {
-      this.buffer[this.fill++] = Math.max(-32768, Math.min(32767, Math.round(input[i] * 32767)));
-      if (this.fill === this.buffer.length) { this.port.postMessage(this.buffer.slice().buffer); this.fill = 0; }
-    }
-    return true;
-  }
-}
-registerProcessor('warp-mic', WarpMic);
-`;
-
-async function startAudio() {
-  if (!config.audio && !config.mic) return;
-  const audio = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
-  const moduleUrl = URL.createObjectURL(new Blob([PLAYER_WORKLET], { type: 'application/javascript' }));
-  await audio.audioWorklet.addModule(moduleUrl);
-  const player = new AudioWorkletNode(audio, 'warp-player', { numberOfInputs: 0, outputChannelCount: [2] });
-  player.connect(audio.destination);
-  const resume = () => { if (audio.state !== 'running') void audio.resume(); };
-  window.addEventListener('pointerdown', resume);
-  window.addEventListener('keydown', resume);
-  resume();
-
-  let ws: WebSocket | null = null;
-  const open = () => {
-    if (closed) return;
-    ws = new WebSocket(`ws://${config.host}:${config.port}`);
-    ws.binaryType = 'arraybuffer';
-    ws.onopen = () => ws!.send(JSON.stringify({ t: 'audio', token: config.token }));
-    ws.onmessage = (event) => {
-      if (typeof event.data === 'string' || !config.audio) return;
-      const data: ArrayBuffer = event.data;
-      if (new Uint8Array(data, 0, 1)[0] !== 2) return;
-      const pcm = data.slice(8);
-      player.port.postMessage(pcm, [pcm]);
-    };
-    ws.onclose = () => { if (!closed) setTimeout(open, 1500); };
-  };
-  open();
-
-  if (config.mic) {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1, sampleRate: 48000 },
-      });
-      const source = audio.createMediaStreamSource(stream);
-      const mic = new AudioWorkletNode(audio, 'warp-mic', { numberOfOutputs: 0 });
-      mic.port.onmessage = (event) => {
-        if (!ws || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 64_000) return;
-        const pcm = new Uint8Array(event.data);
-        const packet = new Uint8Array(4 + pcm.length);
-        packet[0] = 3;
-        packet.set(pcm, 4);
-        ws.send(packet);
-      };
-      source.connect(mic);
-    } catch (error) {
-      console.warn('microphone unavailable:', error);
-    }
-  }
-}
-
-// ---------------------------------------------------------------------------
 
 async function main() {
   setStatus(`Connecting to ${config.name}…`);
   if (typeof VideoDecoder === 'undefined') { fail('This computer cannot decode the stream'); return; }
   codec = await pickCodec();
   connect();
-  if (config.primary) void startAudio().catch((error) => console.warn('audio:', error));
+  if (config.primary && (config.audio || config.mic)) {
+    startAudio({
+      host: config.host, port: config.port, token: config.token, play: config.audio, mic: config.mic,
+      onStats: (s) => { audioStats = s; },
+    }).then((stop) => { if (closed) stop(); else stopAudio = stop; })
+      .catch((error) => console.warn('audio:', error));
+  }
 }
 
 void main();
