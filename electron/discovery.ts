@@ -3,7 +3,7 @@
 
 import * as dgram from 'dgram';
 import * as os from 'os';
-import { execFileSync } from 'child_process';
+import { execFile, execFileSync } from 'child_process';
 
 export const DISCOVERY_PORT = 9751;
 const ANNOUNCE_INTERVAL = 2000;
@@ -20,6 +20,21 @@ export interface DiscoveredHost {
   macs: string[];   // all plausible physical/current interface addresses
   protocol: number; // control protocol the host speaks
   lastSeen: number;
+  wired?: boolean;  // `ip` is the host's address on a cable, not on Wi-Fi
+}
+
+/**
+ * A host with both a cable and Wi-Fi announces itself over each, so the same
+ * host arrives from two addresses in turn. The cable is the one to connect to:
+ * while it has been heard from recently, an announcement over anything else
+ * does not change the address.
+ */
+export function keepsCableAddress(
+  current: { ip: string; wired?: boolean } | undefined, cableSeen: number,
+  next: { ip: string; wired?: boolean }, now: number,
+): boolean {
+  return !!current && current.wired === true && !next.wired && next.ip !== current.ip &&
+    now - cableSeen < HOST_TTL;
 }
 
 export class Discovery {
@@ -27,6 +42,7 @@ export class Discovery {
   private announceTimer: NodeJS.Timeout | null = null;
   private pruneTimer: NodeJS.Timeout | null = null;
   private hosts = new Map<string, DiscoveredHost>();
+  private cableSeen = new Map<string, number>();
   private announcePayload: (() => object) | null = null;
 
   onHostsChanged: ((hosts: DiscoveredHost[]) => void) | null = null;
@@ -50,8 +66,15 @@ export class Discovery {
           macs: normalizeMacList(Array.isArray(msg.macs) ? msg.macs : [msg.mac]),
           protocol: Number(msg.v) || 1,
           lastSeen: Date.now(),
+          wired: msg.link === 'wired',
         };
         const prev = this.hosts.get(host.hostId);
+        if (keepsCableAddress(prev, this.cableSeen.get(host.hostId) ?? 0, host, host.lastSeen)) {
+          host.ip = prev!.ip;
+          host.wired = true;
+        } else if (host.wired) {
+          this.cableSeen.set(host.hostId, host.lastSeen);
+        }
         this.hosts.set(host.hostId, host);
         if (!prev || prev.ip !== host.ip || prev.name !== host.name ||
             prev.displays !== host.displays || prev.mac !== host.mac ||
@@ -67,7 +90,7 @@ export class Discovery {
       const now = Date.now();
       let changed = false;
       for (const [id, h] of this.hosts) {
-        if (now - h.lastSeen > HOST_TTL) { this.hosts.delete(id); changed = true; }
+        if (now - h.lastSeen > HOST_TTL) { this.hosts.delete(id); this.cableSeen.delete(id); changed = true; }
       }
       if (changed) this.emitHosts();
     }, 2000);
@@ -87,9 +110,24 @@ export class Discovery {
 
   private announce() {
     if (!this.socket || !this.announcePayload) return;
-    const data = Buffer.from(JSON.stringify({ warp: 1, type: 'announce', ...this.announcePayload() }));
-    for (const addr of broadcastAddresses()) {
-      this.socket.send(data, DISCOVERY_PORT, addr, () => { /* best effort */ });
+    const payload = { warp: 1, type: 'announce', ...this.announcePayload() };
+    const plain = Buffer.from(JSON.stringify(payload));
+    // Over each network of its own, saying whether that one is a cable.
+    const kinds = linkKinds();
+    const sent = new Set<string>();
+    for (const [name, ifaces] of Object.entries(os.networkInterfaces())) {
+      for (const iface of ifaces || []) {
+        if (iface.family !== 'IPv4' || iface.internal) continue;
+        const address = broadcastOf(iface.address, iface.netmask);
+        if (sent.has(address)) continue;
+        sent.add(address);
+        const link = kinds.get(name);
+        const data = link ? Buffer.from(JSON.stringify({ ...payload, link })) : plain;
+        this.socket.send(data, DISCOVERY_PORT, address, () => { /* best effort */ });
+      }
+    }
+    if (!sent.has('255.255.255.255')) {
+      this.socket.send(plain, DISCOVERY_PORT, '255.255.255.255', () => { /* best effort */ });
     }
   }
 
@@ -106,18 +144,50 @@ export class Discovery {
   }
 }
 
+function broadcastOf(address: string, netmask: string): string {
+  const ip = address.split('.').map(Number);
+  const mask = netmask.split('.').map(Number);
+  return ip.map((oct, i) => (oct & mask[i]) | (~mask[i] & 255)).join('.');
+}
+
 export function broadcastAddresses(): string[] {
   const out = new Set<string>(['255.255.255.255']);
   for (const ifaces of Object.values(os.networkInterfaces())) {
     for (const iface of ifaces || []) {
       if (iface.family !== 'IPv4' || iface.internal) continue;
-      const ip = iface.address.split('.').map(Number);
-      const mask = iface.netmask.split('.').map(Number);
-      const bcast = ip.map((oct, i) => (oct & mask[i]) | (~mask[i] & 255)).join('.');
-      out.add(bcast);
+      out.add(broadcastOf(iface.address, iface.netmask));
     }
   }
   return [...out];
+}
+
+export type LinkKind = 'wired' | 'wifi';
+
+/** From `networksetup -listallhardwareports`: which device is a cable, which is Wi-Fi. */
+export function parseLinkKinds(output: string): Map<string, LinkKind> {
+  const kinds = new Map<string, LinkKind>();
+  for (const match of String(output).matchAll(/Hardware Port:\s*(.+)\r?\nDevice:\s*(\S+)/g)) {
+    const port = match[1];
+    if (/wi-?fi|airport|wlan/i.test(port)) kinds.set(match[2], 'wifi');
+    else if (/ethernet|\blan\b|thunderbolt/i.test(port)) kinds.set(match[2], 'wired');
+  }
+  return kinds;
+}
+
+// Looked up again whenever the set of network devices changes (an adapter or
+// cable plugged in), without holding anything up.
+let knownKinds = new Map<string, LinkKind>();
+let kindsFor = '';
+function linkKinds(): Map<string, LinkKind> {
+  if (process.platform !== 'darwin') return knownKinds;
+  const devices = Object.keys(os.networkInterfaces()).sort().join(',');
+  if (devices !== kindsFor) {
+    kindsFor = devices;
+    execFile('/usr/sbin/networksetup', ['-listallhardwareports'],
+      { encoding: 'utf8', timeout: 3000, maxBuffer: 256 * 1024 },
+      (error, output) => { if (!error) knownKinds = parseLinkKinds(output); else kindsFor = ''; });
+  }
+  return knownKinds;
 }
 
 export function primaryLanIp(): string {
