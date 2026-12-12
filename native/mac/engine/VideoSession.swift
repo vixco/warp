@@ -97,6 +97,8 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var answerBaseUs: UInt64 = 0
     private var answerBaseNextUs = UInt64.max
     private var answerBaseSinceUs: UInt64 = 0
+    /// What an answer usually takes (a slow-moving average).
+    private var answerUsualUs = 0.0
     /// The newest frame had to wait for the link (not for the encoder).
     private var heldByLink = false
     private var windowSent = 0
@@ -114,7 +116,7 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var logSinceUs: UInt64 = 0
     private var logSent = 0, logCaptured = 0, logBytes = 0, logHeld = 0, logCuts = 0
     private var logAnswerSumUs: UInt64 = 0, logAnswerMaxUs: UInt64 = 0, logAnswerN = 0
-    private var viewerDelayMs = 0.0, viewerRttMs = 0.0
+    private var viewerDelayMs = 0.0, viewerRttMs = 0.0, viewerDecodeMs = 0.0
 
     // Rolling statistics.
     private var statCaptured = 0
@@ -453,8 +455,17 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
         return false
     }
 
-    /// How much later than usual an answer may be before frames are held.
-    private var lateRoomUs: UInt64 { return max(20_000, UInt64(2_500_000 / max(1, fps))) }
+    /// How much later than the fastest answer one may be before frames are
+    /// held. On an even link 20 ms. A link (or a viewer) whose answers are
+    /// uneven by nature gets one and a half times its usual lateness, or the
+    /// hold would trip on every other frame (seen in a real session over
+    /// Wi-Fi: fastest answer 6 ms, usual 25 to 35, and half the frames
+    /// skipped). Never more than 50 ms: that is what the picture may then run
+    /// behind on a link that truly carries too little.
+    private var lateRoomUs: UInt64 {
+        let usual = answerUsualUs > Double(answerBaseUs) ? answerUsualUs - Double(answerBaseUs) : 0
+        return UInt64(min(50_000, max(20_000, usual * 1.5)))
+    }
 
     private func noteAnswer(sentToAnswerUs d: UInt64, now: UInt64) {
         if d < answerBaseNextUs { answerBaseNextUs = d }
@@ -466,6 +477,10 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
             answerBaseNextUs = .max
             answerBaseSinceUs = now
         }
+        // Answers that are late beyond anything usual (the link stood still)
+        // say nothing about what is usual.
+        let sample = min(Double(d), Double(answerBaseUs) + 60_000)
+        answerUsualUs = answerUsualUs == 0 ? sample : answerUsualUs + (sample - answerUsualUs) / 64
         logAnswerSumUs += d; logAnswerN += 1
         if d > logAnswerMaxUs { logAnswerMaxUs = d }
     }
@@ -496,13 +511,15 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
         let now = nowMicros()
         let wait: Bool
         if unfocused {
-            // Displays the pointer is not on stay out of the way: at most 60
-            // frames a second, and fewer while the encoder is busy with
-            // another display, down to 15 a second.
+            // A display the pointer is not on: at most 60 frames a second and
+            // one frame in the encoder at a time. That costs the display in
+            // use little (a 1080p frame is 3 ms of encoder), and a window
+            // moving or a video playing there stays smooth. (It used to wait
+            // for the encoder to be idle, down to 15 frames a second, and
+            // with anything animating on the main display it never was:
+            // measured 31 of 56 frames a second sent.)
             let sinceLast = Double(now &- lastSubmitUs)
-            let busy = engine.encoderBusy.get()
             wait = inflight >= 1 || sinceLast < 1_000_000 / unfocusedCap * 0.9
-                || (busy >= 1 && sinceLast < 33_000) || (busy >= 2 && sinceLast < 66_000)
         } else {
             wait = inflight >= allowedDepth
         }
@@ -747,12 +764,16 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
         let seconds = Double(now &- logSinceUs) / 1_000_000
         if logSinceUs != 0, logSent >= 25, seconds > 0 {
             let answer = logAnswerN > 0 ? Double(logAnswerSumUs) / Double(logAnswerN) / 1000 : 0
-            var line = String(format: "video %d (%dx%d): %.0f of %.0f frames/s sent, %.1f Mbit/s (aiming at %.0f of %.0f), answered after %.0f ms (fastest %.0f, slowest %.0f), %d frames skipped for the link, %d rate cuts",
+            var line = String(format: "video %d (%dx%d): %.0f of %.0f frames/s sent, %.1f Mbit/s (aiming at %.0f of %.0f), answered after %.0f ms (fastest %.0f, usual %.0f, slowest %.0f), %d frames skipped for the link, %d rate cuts",
                               conn.id, width, height, Double(logSent) / seconds, Double(logCaptured) / seconds,
                               Double(logBytes) * 8 / seconds / 1_000_000, Double(rateNow) / 1_000_000,
-                              Double(targetBitrate) / 1_000_000, answer, Double(answerBaseUs) / 1000,
+                              Double(targetBitrate) / 1_000_000, answer, Double(answerBaseUs) / 1000, answerUsualUs / 1000,
                               Double(logAnswerMaxUs) / 1000, logHeld, logCuts)
-            if viewerDelayMs > 0 { line += String(format: "; viewer: %.0f ms behind, round trip %.1f ms", viewerDelayMs, viewerRttMs) }
+            if unfocusedCap > 0 { line += unfocused ? ", pointer elsewhere" : ", pointer here" }
+            if viewerDelayMs > 0 {
+                line += String(format: "; viewer: %.0f ms behind, round trip %.1f ms", viewerDelayMs, viewerRttMs)
+                if viewerDecodeMs > 0 { line += String(format: ", decodes and shows in %.1f ms", viewerDecodeMs) }
+            }
             logLine(line)
         }
         logSinceUs = now
@@ -824,8 +845,10 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
             }
         case "vs":
             // What the viewer itself measures, for the log.
-            let delay = m.double("d") ?? 0, rtt = m.double("r") ?? 0
-            queue.async { [weak self] in self?.viewerDelayMs = delay; self?.viewerRttMs = rtt }
+            let delay = m.double("d") ?? 0, rtt = m.double("r") ?? 0, decode = m.double("dec") ?? 0
+            queue.async { [weak self] in
+                self?.viewerDelayMs = delay; self?.viewerRttMs = rtt; self?.viewerDecodeMs = decode
+            }
         case "cfg":
             queue.async { [weak self] in self?.reconfigure(m) }
         default:

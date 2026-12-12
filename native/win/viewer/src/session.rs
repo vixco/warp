@@ -356,6 +356,10 @@ pub fn housekeeping(shared: Arc<Shared>) {
                 "host": s.host_fps,
                 "keys": s.key_requests,
             });
+            // The same figures for the Mac's log of the session.
+            if s.frames > 0 {
+                shared.send(&format!("{{\"t\":\"vs\",\"d\":{},\"r\":{},\"dec\":{}}}", report["delay"], report["rtt"], report["decode"]));
+            }
             s.frames = 0; s.bytes = 0; s.delay_sum = 0.0; s.delay_count = 0;
             s.fresh_delay_sum = 0.0; s.fresh_delay_count = 0; s.decode_sum = 0.0;
             report
