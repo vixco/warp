@@ -20,21 +20,17 @@ final class Encoder {
     let height: Int
     private(set) var bitrate: Int
 
-    init?(width: Int, height: Int, hevc: Bool, bitrate: Int, fps: Double, lowLatency: Bool) {
+    init?(width: Int, height: Int, hevc: Bool, bitrate: Int, fps: Double, compatible: Bool = false) {
         self.width = width
         self.height = height
         self.hevc = hevc
         self.bitrate = bitrate
 
-        var spec: [CFString: Any] = [
+        // The ordinary real-time rate control, on purpose: Apple's low-latency
+        // rate control needs 9.6 ms per 1440p frame and stops at 103 fps.
+        let spec: [CFString: Any] = [
             kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true,
         ]
-        // Apple's low-latency rate control encodes one frame at a time in
-        // about 10 ms (1440p) but tops out near 100 fps. The normal real-time
-        // mode pipelines frames: about 16 ms each, up to 200 fps.
-        if lowLatency {
-            spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = true
-        }
         var created: VTCompressionSession?
         let status = VTCompressionSessionCreate(
             allocator: nil, width: Int32(width), height: Int32(height),
@@ -56,6 +52,17 @@ final class Encoder {
         set(kVTCompressionPropertyKey_MaxKeyFrameInterval, 1_000_000 as CFNumber)
         set(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 86_400 as CFNumber)
         set(kVTCompressionPropertyKey_AverageBitRate, bitrate as CFNumber)
+        // The encoder picks how thorough it is from the frame rate it is told
+        // to expect, not from the frames it gets. Told nothing, it takes 15 ms
+        // for a 1440p frame. Told 240 and to favour speed, it takes 5.6 ms
+        // (7.6 ms with two frames overlapping, 208 fps). It then needs more
+        // bits for the same sharpness, which FrameRatePolicy.bitrate gives it,
+        // and it marks the stream "high tier". `compatible` leaves all of that
+        // out: the slower stream every viewer has been shown to decode.
+        if !compatible {
+            set(kVTCompressionPropertyKey_ExpectedFrameRate, 240 as CFNumber)
+            set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue, optional: true)
+        }
         if #available(macOS 15.0, *) {
             set(kVTCompressionPropertyKey_MaximumRealTimeFrameRate, fps as CFNumber, optional: true)
         }
@@ -198,30 +205,36 @@ final class Encoder {
 /// the budget is streamed at an even divisor of it (240 -> 120): an even
 /// divisor keeps frame pacing perfectly regular on the client's panel.
 enum FrameRatePolicy {
-    /// Measured on an M4: the hardware encoder sustains roughly 830 megapixels
-    /// per second in total (1440p at ~200 fps), and about 380 in low-latency
-    /// mode (1440p at ~100 fps).
+    /// What the hardware encoder of an M4 sustains in megapixels per second
+    /// with frames overlapping (1440p at a little over 200 fps).
     static let pixelBudgetPerSecond = 900_000_000.0
-    static let lowLatencyBudgetPerSecond = 450_000_000.0
 
     /// The display's own refresh rate when the encoder can keep up with it,
     /// otherwise an even fraction of it so frames stay evenly paced.
-    static func rate(width: Int, height: Int, nativeHz: Double, lowLatency: Bool) -> Double {
+    static func rate(width: Int, height: Int, nativeHz: Double) -> Double {
         let hz = min(max(24, nativeHz), 240)
-        let budget = lowLatency ? lowLatencyBudgetPerSecond : pixelBudgetPerSecond
         let pixels = Double(width * height)
         for divisor in [1.0, 2.0, 3.0, 4.0] {
             let candidate = hz / divisor
-            if pixels * candidate <= budget { return candidate }
+            if pixels * candidate <= pixelBudgetPerSecond { return candidate }
         }
-        return max(30, budget / pixels)
+        return max(30, pixelBudgetPerSecond / pixels)
     }
 
-    /// A starting bitrate that keeps desktop text clean: roughly 0.10 bits per
-    /// pixel for HEVC, clamped to a sane band. `quality` scales it.
-    static func bitrate(width: Int, height: Int, fps: Double, hevc: Bool, quality: Double) -> Int {
-        let bpp = hevc ? 0.10 : 0.17
-        let raw = Double(width * height) * min(fps, 120) * bpp * quality
-        return Int(min(max(raw, 12_000_000), 120_000_000))
+    /// The bitrate the encoder may use while the whole picture moves; a
+    /// quiet desktop uses a fraction of it. Measured with dense text
+    /// scrolling at 1440p and 120 fps: 0.10 bits per pixel gives 37 dB
+    /// (soft), 0.20 gives 43 dB, 0.27 gives 45 dB, and once the picture
+    /// stands still it settles near 48 dB. `quality` scales it.
+    ///
+    /// `compatible` gives the figures Warp used before, for a viewer whose
+    /// decoder turns out not to take the faster, sharper stream.
+    static func bitrate(width: Int, height: Int, fps: Double, hevc: Bool, quality: Double,
+                        compatible: Bool = false) -> Int {
+        let pixelRate = Double(width * height) * min(fps, 120)
+        if compatible {
+            return Int(min(max(pixelRate * (hevc ? 0.10 : 0.17) * quality, 12_000_000), 56_000_000))
+        }
+        return Int(min(max(pixelRate * (hevc ? 0.27 : 0.42) * quality, 24_000_000), 200_000_000))
     }
 }

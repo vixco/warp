@@ -299,8 +299,8 @@ function renderSettings() {
     button.setAttribute('aria-checked', String(on));
   }
   $('mode-hint').textContent = settings.responsive
-    ? 'About 100 frames per second, with the shortest delay between your hand and the screen.'
-    : 'Up to 240 frames per second, matching each monitor. Adds a few milliseconds.';
+    ? 'Up to 120 frames per second, with the shortest delay between your hand and the screen.'
+    : 'Up to 240 frames per second, matching each monitor. Adds about two milliseconds in fast motion.';
   $<HTMLInputElement>('quality').value = String(settings.quality);
   for (const id of ['audio', 'muteHost', 'mic', 'swapCtrlCmd', 'launchAtLogin'] as const) {
     $<HTMLInputElement>(id).checked = settings[id];

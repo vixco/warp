@@ -28,6 +28,8 @@ final class Engine {
     let cursor = CursorTracker()
     let audio = AudioHub()
     let lid = LidGuard()
+    /// Frames in the hardware encoder right now, over all displays.
+    let encoderBusy = Atomic<Int>(0)
 
     private let tokens = Atomic<Set<String>>([])
     private var sessions: [Int: VideoSession] = [:]   // main queue
@@ -127,12 +129,16 @@ final class Engine {
         DispatchQueue.main.async { self.rebalance() }
     }
 
-    /// When every display together would exceed the encoder's budget, displays
-    /// the user is not pointing at are held to 60 fps so the one in use keeps
-    /// its full rate.
+    func encoderFree(after session: VideoSession) {
+        DispatchQueue.main.async {
+            for s in self.sessions.values where s !== session { s.kick() }
+        }
+    }
+
     private func rebalance() {
-        let total = sessions.values.reduce(0.0) { $0 + $1.pixelRate }
-        let cap = sessions.count > 1 && total > 800_000_000 ? 60.0 : 0.0
+        // With more than one display, the ones the pointer is not on are held
+        // to 60 fps so the one in use has the encoder to itself.
+        let cap = sessions.count > 1 ? 60.0 : 0.0
         for s in sessions.values { s.unfocusedCap = cap }
     }
 

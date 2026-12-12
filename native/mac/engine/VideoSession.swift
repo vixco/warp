@@ -53,8 +53,11 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var seq: UInt32 = 0
     private var ackedSeq: UInt32 = 0
     private var everAcked = false
+    private var firstSentUs: UInt64 = 0
+    private var compatible = false
     private var clientDecodeQueue = 0
     private var refineCount = 0
+    private static let refineAfterUs: [UInt64] = [55_000, 110_000, 180_000, 280_000, 420_000, 620_000, 900_000]
     private var timer: DispatchSourceTimer?
 
     // Adaptive bitrate.
@@ -64,6 +67,13 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
     // Rolling statistics.
     private var statCaptured = 0
     private var statCallbacks = 0
+    private var statCaptureDelayUs = 0.0
+    private var statCaptureDelayN = 0
+    private static let ticksToMicros: Double = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        return Double(info.numer) / Double(info.denom) / 1000.0
+    }()
     private var lastCallbackUs: UInt64 = 0
     private var watchFromUs: UInt64 = 0
     /// When the viewer last said anything (it pings every second).
@@ -140,13 +150,12 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
             applyRatePolicy()
             encoder?.invalidate()
             guard let enc = Encoder(width: width, height: height, hevc: options.hevc,
-                                    bitrate: targetBitrate, fps: fps,
-                                    lowLatency: options.lowLatency) else {
+                                    bitrate: targetBitrate, fps: fps, compatible: compatible) else {
                 fail("hardware encoder unavailable")
                 return
             }
             encoder = enc
-            inflight = 0
+            forgetInflight()
         }
 
         let filter = SCContentFilter(display: display, excludingWindows: [])
@@ -219,10 +228,27 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func applyRatePolicy() {
-        fps = FrameRatePolicy.rate(width: width, height: height, nativeHz: nativeHz,
-                                   lowLatency: options.lowLatency)
+        fps = FrameRatePolicy.rate(width: width, height: height, nativeHz: nativeHz)
         targetBitrate = FrameRatePolicy.bitrate(width: width, height: height, fps: fps,
-                                                hevc: options.hevc, quality: options.quality)
+                                                hevc: options.hevc, quality: options.quality,
+                                                compatible: compatible)
+    }
+
+    /// Frames have been going out for seconds and the viewer has not shown
+    /// one: its decoder does not take this stream. Start again with the plain
+    /// one, once.
+    private func fallBackIfUnseen(now: UInt64) {
+        guard !compatible, !everAcked, firstSentUs != 0, now &- firstSentUs > 4_000_000 else { return }
+        compatible = true
+        applyRatePolicy()
+        logLine("video \(conn.id): viewer shows no picture; switching to the compatible stream (\(targetBitrate / 1_000_000) Mbit/s)")
+        encoder?.invalidate()
+        forgetInflight()
+        encoder = Encoder(width: width, height: height, hevc: options.hevc, bitrate: targetBitrate, fps: fps,
+                          compatible: true)
+        if encoder == nil { fail("hardware encoder unavailable"); return }
+        wantKey = true
+        trySubmit()
     }
 
     private func makeConfiguration() -> SCStreamConfiguration {
@@ -267,7 +293,34 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             self.encoder?.invalidate()
             self.encoder = nil
+            self.forgetInflight()
             self.lastBuffer = nil
+        }
+    }
+
+    /// Frames handed to an encoder that was just thrown away may never come
+    /// back; take them out of the shared count so other displays do not wait
+    /// for them.
+    private func forgetInflight() {
+        let lost = inflight
+        inflight = 0
+        if lost > 0 { engine.encoderBusy.mutate { $0 = max(0, $0 - lost) } }
+    }
+
+    private func frameLeftEncoder() {
+        guard inflight > 0 else { return }
+        inflight -= 1
+        var idle = false
+        engine.encoderBusy.mutate { $0 = max(0, $0 - 1); idle = $0 == 0 }
+        // Displays that held back for this one get their turn right away.
+        if idle, unfocusedCap > 0 { engine.encoderFree(after: self) }
+    }
+
+    /// The encoder is free: send the frame this display was holding back.
+    func kick() {
+        queue.async { [weak self] in
+            guard let self = self, !self.stopped, self.pendingLatest else { return }
+            self.trySubmit()
         }
     }
 
@@ -284,6 +337,13 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
               let raw = info[.status] as? Int,
               SCFrameStatus(rawValue: raw) == .complete,
               let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        if let shown = info[.displayTime] as? UInt64 {
+            let nowTicks = mach_absolute_time()
+            if nowTicks > shown {
+                statCaptureDelayUs += Double(nowTicks - shown) * VideoSession.ticksToMicros
+                statCaptureDelayN += 1
+            }
+        }
         accept(buffer)
     }
 
@@ -317,20 +377,43 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
         return false
     }
 
-    private func throttled(now: UInt64) -> Bool {
-        // Until the pointer has been somewhere, nothing counts as unfocused.
+    /// True for a display the pointer is not on, when there is more than one.
+    private var unfocused: Bool {
+        guard unfocusedCap > 0 else { return false }
         let focus = engine.input.focusedDisplay.get()
-        guard unfocusedCap > 0, focus != 0, focus != options.displayID else { return false }
-        return Double(now - lastSubmitUs) < 1_000_000 / unfocusedCap * 0.9
+        if focus != 0 { return focus != options.displayID }
+        // Until the pointer has moved, assume it is on the primary monitor.
+        return !(engine.displays.spec(for: options.displayID)?.primary ?? true)
     }
 
-    /// Encodes the newest captured frame if the pipeline has room.
+    /// How many frames this display may have in the encoder at once.
+    ///
+    /// The encoder is one shared piece of hardware. A 1440p frame on its own
+    /// is out in 5.6 ms, which is good for 120 a second. A second frame may
+    /// start while the first is still in there: both then take 7.6 ms, and
+    /// 208 a second fit. That only happens when the screen really changes
+    /// that fast; typing and video never overlap. A third frame adds 4 ms for
+    /// ten more frames a second, so it is never allowed. "Lowest delay" does
+    /// not overlap at all.
+    private var allowedDepth: Int { return options.lowLatency ? 1 : 2 }
+
+    /// Encodes the newest captured frame if the encoder has room.
     private func trySubmit() {
         guard !stopped, let buffer = lastBuffer else { return }
         let now = nowMicros()
-        // Low-latency mode works on one frame at a time; the normal mode is a
-        // pipeline that only reaches full speed with several frames in it.
-        if inflight >= (options.lowLatency ? 1 : 4) || throttled(now: now) {
+        let wait: Bool
+        if unfocused {
+            // Displays the pointer is not on stay out of the way: at most 60
+            // frames a second, and fewer while the encoder is busy with
+            // another display, down to 15 a second.
+            let sinceLast = Double(now &- lastSubmitUs)
+            let busy = engine.encoderBusy.get()
+            wait = inflight >= 1 || sinceLast < 1_000_000 / unfocusedCap * 0.9
+                || (busy >= 1 && sinceLast < 33_000) || (busy >= 2 && sinceLast < 66_000)
+        } else {
+            wait = inflight >= allowedDepth
+        }
+        if wait {
             pendingLatest = true
             return
         }
@@ -347,6 +430,7 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private func submit(_ buffer: CVPixelBuffer, captureUs: UInt64) {
         guard let encoder = encoder else { return }
         inflight += 1
+        engine.encoderBusy.mutate { $0 += 1 }
         seq &+= 1
         let mySeq = seq
         let key = wantKey
@@ -371,7 +455,8 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 let size = frame.count
                 self.conn.sendBinary(frame)
                 self.queue.async {
-                    self.inflight -= 1
+                    self.frameLeftEncoder()
+                    if self.firstSentUs == 0 { self.firstSentUs = finished }
                     self.statSent += 1
                     self.statBytes += size
                     self.statEncodeUs += UInt64(encodeUs)
@@ -379,7 +464,7 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
             } else {
                 self.queue.async {
-                    self.inflight -= 1
+                    self.frameLeftEncoder()
                     self.wantKey = true
                     if self.pendingLatest { self.trySubmit() }
                 }
@@ -402,11 +487,15 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
         tickCount += 1
         let now = nowMicros()
 
+        fallBackIfUnseen(now: now)
         if pendingLatest || wantKey {
             trySubmit()
-        } else if inflight == 0, lastBuffer != nil, refineCount < 2,
-                  now - lastCaptureUs > UInt64(120_000 * (refineCount + 1)) {
-            // Screen went still: spend a frame making the final image sharp.
+        } else if inflight == 0, lastBuffer != nil, refineCount < VideoSession.refineAfterUs.count,
+                  now - lastCaptureUs > VideoSession.refineAfterUs[refineCount] {
+            // The screen went still: encode the same picture again. Every
+            // pass spends its bits on detail instead of motion, so text is
+            // crisp within a fraction of a second (measured: 45 dB while
+            // scrolling, 47 after the first pass, 48 after more).
             refineCount += 1
             trySubmit()
         }
@@ -483,6 +572,7 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
             "fps": (sent * 10).rounded() / 10,
             "cap": (Double(statCaptured) / seconds).rounded(),
             "cb": (Double(statCallbacks) / seconds).rounded(),
+            "cdl": statCaptureDelayN > 0 ? (statCaptureDelayUs / Double(statCaptureDelayN) / 100).rounded() / 10 : 0,
             "drop": statDropped,
             "mbps": (Double(statBytes) * 8 / seconds / 1_000_000 * 10).rounded() / 10,
             "enc": statSent > 0 ? Double(statEncodeUs) / Double(statSent) / 1000 : 0,
@@ -490,7 +580,7 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
             "rate": fps,
         ]
         conn.sendJSON(message)
-        statCaptured = 0; statCallbacks = 0; statSent = 0; statDropped = 0; statBytes = 0; statEncodeUs = 0
+        statCaptured = 0; statCallbacks = 0; statCaptureDelayUs = 0; statCaptureDelayN = 0; statSent = 0; statDropped = 0; statBytes = 0; statEncodeUs = 0
     }
 
     // MARK: - Messages from the viewer
