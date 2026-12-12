@@ -46,6 +46,18 @@ interface LocalMonitor {
   spec: MonitorSpec;
 }
 
+const COMMON_WIDTHS = [1280, 1360, 1366, 1440, 1600, 1680, 1920, 2048, 2560, 2880, 3000, 3200, 3440, 3840, 5120, 6016, 7680];
+const COMMON_HEIGHTS = [720, 768, 800, 900, 1024, 1050, 1080, 1200, 1440, 1600, 1800, 1920, 2160, 2400, 2880, 3384, 4320];
+
+/** Windows reports monitors in scaled units rounded to whole numbers, so at a
+ *  scale like 110% the pixel size comes back a pixel or two off (2561x1441).
+ *  Snap to the standard size it must be, or else to an even number. */
+// ponytail: fixed list of standard sizes; an unusual panel within 3 px of one is snapped to it.
+export function snapPixels(value: number, common: number[]): number {
+  const near = common.find((c) => Math.abs(c - value) <= 3);
+  return near ?? Math.round(value / 2) * 2;
+}
+
 /** This computer's monitors in physical pixels, at the resolution and refresh
  *  rate the operating system is using for each. */
 export function localMonitors(): LocalMonitor[] {
@@ -71,7 +83,7 @@ export function localMonitors(): LocalMonitor[] {
     return {
       display,
       spec: {
-        w: rect.width, h: rect.height,
+        w: snapPixels(rect.width, COMMON_WIDTHS), h: snapPixels(rect.height, COMMON_HEIGHTS),
         hz: Math.round(display.displayFrequency) || 60,
         x: rect.x, y: rect.y,
         primary: display.id === primaryId,
