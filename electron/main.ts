@@ -3,8 +3,7 @@
 // one fullscreen viewer per monitor.
 
 import {
-  app, BrowserWindow, ipcMain, Menu, Tray, nativeImage, powerMonitor, screen, shell,
-} from 'electron';
+  app, BrowserWindow, ipcMain, Menu, Tray, nativeImage, powerMonitor, screen, shell, powerSaveBlocker } from 'electron';
 import { autoUpdater } from 'electron-updater';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
@@ -200,6 +199,8 @@ async function refreshPermissions() {
   if (changed) pushHostState();
 }
 
+let hostingAwake: number | null = null;
+
 async function startHosting(): Promise<{ ok: boolean; error?: string }> {
   if (control?.running) return { ok: true };
   if (!HostEngine.available()) return { ok: false, error: 'Hosting needs a Mac' };
@@ -244,6 +245,9 @@ async function startHosting(): Promise<{ ok: boolean; error?: string }> {
       platform: process.platform, displays: 1, mac: macs[0] || '', macs, v: PROTOCOL,
     };
   });
+  // While hosting, macOS must not put this app to sleep in the background
+  // ("App Nap"): it accepts the connections and keeps the session together.
+  if (hostingAwake === null) hostingAwake = powerSaveBlocker.start('prevent-app-suspension');
   settings.hostingEnabled = true;
   saveSettings();
   await refreshPermissions();
@@ -252,6 +256,7 @@ async function startHosting(): Promise<{ ok: boolean; error?: string }> {
 }
 
 function stopHosting(remember = true) {
+  if (hostingAwake !== null) { powerSaveBlocker.stop(hostingAwake); hostingAwake = null; }
   discovery.stopAnnouncing();
   control?.stop();
   control = null;

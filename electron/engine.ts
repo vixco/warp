@@ -7,6 +7,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as net from 'net';
 import { Worker } from 'worker_threads';
+import { RELAY_SOURCE } from './relay';
 import { app, powerMonitor, systemPreferences } from 'electron';
 
 export interface MonitorSpec {
@@ -24,27 +25,6 @@ export interface EngineStatus {
   mic: string | null;
   version: number;
 }
-
-// The engine only listens on this Mac. This relay, running on its own thread
-// inside the Warp app, is what the network talks to. macOS's firewall asks
-// permission per program, and the app already has it; a helper program would
-// make the user answer that question again (and the picture would stay black
-// until they did).
-const RELAY = `
-const net = require('net');
-const { workerData, parentPort } = require('worker_threads');
-const server = net.createServer((client) => {
-  const engine = net.connect({ host: '127.0.0.1', port: workerData.target });
-  client.setNoDelay(true); engine.setNoDelay(true);
-  client.setKeepAlive(true, 10000);
-  const end = () => { client.destroy(); engine.destroy(); };
-  client.on('error', end); engine.on('error', end);
-  client.on('close', end); engine.on('close', end);
-  client.pipe(engine); engine.pipe(client);
-});
-server.on('error', (error) => parentPort.postMessage({ error: String(error && error.message || error) }));
-server.listen(workerData.port, '0.0.0.0', () => parentPort.postMessage({ ok: true }));
-`;
 
 /** What the engine reports (among it a line every five seconds on how each
  *  screen's link is doing), kept so a session that felt slow can be looked
@@ -76,9 +56,11 @@ export class HostEngine {
   private startRelay(port: number, target: number): Promise<{ ok: boolean; error?: string }> {
     this.stopRelay();
     return new Promise((resolve) => {
-      const worker = new Worker(RELAY, { eval: true, workerData: { port, target } });
+      const helper = process.env.WARP_RELAY === 'app' ? '' : HostEngine.binaryPath();
+      const worker = new Worker(RELAY_SOURCE, { eval: true, workerData: { port, target, helper } });
       this.relay = worker;
-      worker.once('message', (m: { ok?: boolean; error?: string }) => {
+      worker.on('message', (m: { ok?: boolean; error?: string; note?: string }) => {
+        if (m.note) { hostLog(`relay: ${m.note}`); return; }
         resolve(m.ok ? { ok: true } : { ok: false, error: `Port ${port} is in use (${m.error})` });
       });
       worker.once('error', (error) => resolve({ ok: false, error: String(error.message || error) }));

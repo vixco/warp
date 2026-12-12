@@ -283,7 +283,15 @@ if let flag = CommandLine.arguments.firstIndex(of: "--configure"),
     exit(0)
 }
 
+// Started as `warp-host relay <port>`: carry one connection, nothing else.
+runRelayIfAsked()
+
 setvbuf(stdout, nil, _IOLBF, 0)
+
+// Picture and sound are due within milliseconds: macOS must not stretch this
+// program's timers or slow it down when the Mac is busy with other things.
+let latencyCritical = ProcessInfo.processInfo.beginActivity(
+    options: [.userInitiated, .latencyCritical], reason: "Warp is sharing this Mac")
 // Connect to the window server (cursor images, displays) without becoming a
 // visible app: no Dock icon, no menu bar.
 NSApplication.shared.setActivationPolicy(.prohibited)
@@ -315,6 +323,16 @@ let terminationSources: [DispatchSourceSignal] = [SIGTERM, SIGINT].map { number 
     source.resume()
     return source
 }
+
+// For the log of a session: how the Wi-Fi is doing, every half minute while
+// someone is connected (signal and the speed the radio sends at).
+let wifiTimer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+wifiTimer.schedule(deadline: .now() + 5, repeating: 30)
+wifiTimer.setEventHandler {
+    guard engine.server.connectionCount > 0, let line = wifiReport() else { return }
+    logLine(line)
+}
+wifiTimer.resume()
 
 emit(["ev": "ready", "version": engineVersion])
 RunLoop.main.run()

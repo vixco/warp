@@ -117,6 +117,8 @@ final class MediaServer {
     private let queue = DispatchQueue(label: "warp.net", qos: .userInteractive)
     private let connections = Atomic<[Int: ClientConnection]>([:])
     var onConnection: ((ClientConnection) -> Void)?
+    /// How many clients are connected right now.
+    var connectionCount: Int { return connections.get().count }
 
     /// `local`: only reachable from this Mac. The Warp app then relays the
     /// network side, so macOS never asks whether this helper may accept

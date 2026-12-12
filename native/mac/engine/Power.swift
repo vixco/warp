@@ -1,3 +1,4 @@
+import CoreWLAN
 import Foundation
 import CoreGraphics
 import IOKit
@@ -162,4 +163,22 @@ final class LidGuard {
         guard (try? helper.run()) != nil else { return }
         if wait { helper.waitUntilExit() }
     }
+}
+
+// MARK: - Wi-Fi figures for the log
+
+
+/// One line on the Wi-Fi link, or nil when this Mac is not on Wi-Fi.
+func wifiReport() -> String? {
+    guard let wifi = CWWiFiClient.shared().interface(), wifi.powerOn(), wifi.transmitRate() > 0 else { return nil }
+    let channel = wifi.wlanChannel()
+    let width: String
+    switch channel?.channelWidth {
+    case .width20MHz?: width = "20"
+    case .width40MHz?: width = "40"
+    case .width80MHz?: width = "80"
+    case .width160MHz?: width = "160"
+    default: width = "?"
+    }
+    return "wifi: signal \(wifi.rssiValue()) dBm, noise \(wifi.noiseMeasurement()) dBm, sending at \(Int(wifi.transmitRate())) Mbit/s, channel \(channel?.channelNumber ?? 0) (\(width) MHz)"
 }
