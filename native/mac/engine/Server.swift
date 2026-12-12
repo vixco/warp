@@ -116,7 +116,10 @@ final class MediaServer {
     private let connections = Atomic<[Int: ClientConnection]>([:])
     var onConnection: ((ClientConnection) -> Void)?
 
-    func start(port: UInt16) throws {
+    /// `local`: only reachable from this Mac. The Warp app then relays the
+    /// network side, so macOS never asks whether this helper may accept
+    /// incoming connections.
+    func start(port: UInt16, local: Bool = false) throws {
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         tcp.enableKeepalive = true
@@ -131,7 +134,13 @@ final class MediaServer {
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
             throw EngineError.message("invalid port")
         }
-        let l = try NWListener(using: params, on: nwPort)
+        let l: NWListener
+        if local {
+            params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: nwPort)
+            l = try NWListener(using: params)
+        } else {
+            l = try NWListener(using: params, on: nwPort)
+        }
         l.newConnectionHandler = { [weak self] nw in
             guard let self = self else { return }
             let conn = ClientConnection(nw)

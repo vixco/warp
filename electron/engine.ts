@@ -5,6 +5,8 @@
 import { spawn, ChildProcess } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
+import * as net from 'net';
+import { Worker } from 'worker_threads';
 import { app, powerMonitor } from 'electron';
 
 export interface MonitorSpec {
@@ -23,7 +25,58 @@ export interface EngineStatus {
   version: number;
 }
 
+// The engine only listens on this Mac. This relay, running on its own thread
+// inside the Warp app, is what the network talks to. macOS's firewall asks
+// permission per program, and the app already has it; a helper program would
+// make the user answer that question again (and the picture would stay black
+// until they did).
+const RELAY = `
+const net = require('net');
+const { workerData, parentPort } = require('worker_threads');
+const server = net.createServer((client) => {
+  const engine = net.connect({ host: '127.0.0.1', port: workerData.target });
+  client.setNoDelay(true); engine.setNoDelay(true);
+  client.setKeepAlive(true, 10000);
+  const end = () => { client.destroy(); engine.destroy(); };
+  client.on('error', end); engine.on('error', end);
+  client.on('close', end); engine.on('close', end);
+  client.pipe(engine); engine.pipe(client);
+});
+server.on('error', (error) => parentPort.postMessage({ error: String(error && error.message || error) }));
+server.listen(workerData.port, '0.0.0.0', () => parentPort.postMessage({ ok: true }));
+`;
+
+function freeLocalPort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.on('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const port = (probe.address() as net.AddressInfo).port;
+      probe.close(() => resolve(port));
+    });
+  });
+}
+
 export class HostEngine {
+  private relay: Worker | null = null;
+
+  private startRelay(port: number, target: number): Promise<{ ok: boolean; error?: string }> {
+    this.stopRelay();
+    return new Promise((resolve) => {
+      const worker = new Worker(RELAY, { eval: true, workerData: { port, target } });
+      this.relay = worker;
+      worker.once('message', (m: { ok?: boolean; error?: string }) => {
+        resolve(m.ok ? { ok: true } : { ok: false, error: `Port ${port} is in use (${m.error})` });
+      });
+      worker.once('error', (error) => resolve({ ok: false, error: String(error.message || error) }));
+    });
+  }
+
+  private stopRelay() {
+    void this.relay?.terminate();
+    this.relay = null;
+  }
+
   private proc: ChildProcess | null = null;
   private pending = new Map<number, (reply: any) => void>();
   private nextId = 1;
@@ -62,7 +115,7 @@ export class HostEngine {
     proc.stderr!.on('data', (chunk) => console.error('[engine]', String(chunk).trimEnd()));
     proc.on('exit', () => {
       const unexpected = this.proc === proc;
-      if (unexpected) this.proc = null;
+      if (unexpected) { this.proc = null; this.stopRelay(); }
       for (const resolve of this.pending.values()) resolve({ ok: false, error: 'engine stopped' });
       this.pending.clear();
       this.setDisplayAwake(false);
@@ -71,10 +124,19 @@ export class HostEngine {
     });
     proc.stdin!.on('error', () => { /* engine went away; exit handler cleans up */ });
 
-    const reply = await this.request('start', { port: mediaPort }, 8000);
+    let local = 0;
+    try { local = await freeLocalPort(); } catch { /* fall through to the error below */ }
+    const reply = local
+      ? await this.request('start', { port: local, local: true }, 8000)
+      : { ok: false, error: 'No free local port' };
     if (!reply.ok) {
       this.stop();
       return { ok: false, error: reply.error || 'The host engine did not start' };
+    }
+    const relayed = await this.startRelay(mediaPort, local);
+    if (!relayed.ok) {
+      this.stop();
+      return relayed;
     }
     this.startSystemAwake(proc.pid!);
     this.clientConnected = false;
@@ -85,6 +147,7 @@ export class HostEngine {
   stop() {
     const proc = this.proc;
     this.proc = null;
+    this.stopRelay();
     this.setDisplayAwake(false);
     this.stopSystemAwake();
     if (!proc) return;

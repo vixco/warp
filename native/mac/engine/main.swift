@@ -143,7 +143,7 @@ final class Engine {
             let port = UInt16(clamping: m.int("port") ?? 9752)
             do {
                 server.onConnection = { [weak self] conn in self?.accept(conn) }
-                try server.start(port: port)
+                try server.start(port: port, local: m.bool("local"))
                 lid.hasClientDisplays = { [weak self] in self?.displays.hasArrangedGroup ?? false }
                 displays.onDisplaysChanged = { [weak self] in
                     guard let self = self else { return }
