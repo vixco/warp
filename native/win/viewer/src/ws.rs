@@ -49,6 +49,7 @@ pub fn connect(host: &str, port: u16) -> io::Result<(Reader, Writer)> {
     let address = (host, port).to_socket_addrs()?.next().ok_or(other("address not found"))?;
     let stream = TcpStream::connect_timeout(&address, Duration::from_secs(4))?;
     stream.set_nodelay(true)?;
+    acknowledge_at_once(&stream);
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
@@ -161,3 +162,29 @@ impl Writer {
         if let Ok(stream) = self.stream.lock() { let _ = stream.shutdown(Shutdown::Both); }
     }
 }
+
+/// Windows normally waits up to 200 ms before acknowledging a lone packet.
+/// The Mac's sender waits for those acknowledgements whenever it is building
+/// up speed, so here every packet is acknowledged at once.
+#[cfg(windows)]
+fn acknowledge_at_once(stream: &TcpStream) {
+    use std::os::windows::io::AsRawSocket;
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAIoctl(socket: usize, code: u32, input: *const core::ffi::c_void, input_len: u32,
+                    output: *mut core::ffi::c_void, output_len: u32, returned: *mut u32,
+                    overlapped: *mut core::ffi::c_void, completion: *const core::ffi::c_void) -> i32;
+    }
+    const SIO_TCP_SET_ACK_FREQUENCY: u32 = 0x9800_0017;
+    let frequency: u32 = 1;
+    let mut returned: u32 = 0;
+    // Best effort: a system that refuses simply keeps its default.
+    unsafe {
+        WSAIoctl(stream.as_raw_socket() as usize, SIO_TCP_SET_ACK_FREQUENCY,
+                 &frequency as *const u32 as *const core::ffi::c_void, 4,
+                 std::ptr::null_mut(), 0, &mut returned, std::ptr::null_mut(), std::ptr::null());
+    }
+}
+
+#[cfg(not(windows))]
+fn acknowledge_at_once(_stream: &TcpStream) {}

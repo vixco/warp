@@ -130,6 +130,14 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
     }()
     private var lastCallbackUs: UInt64 = 0
     private var watchFromUs: UInt64 = 0
+    /// The capture was started again only because it had been silent; the
+    /// first picture of the new one is compared with the last one shown.
+    private var probing = false
+    /// Set with `probing`, until the new capture reports that it runs.
+    private var keepPicture = false
+    /// How long a capture may be silent before it is started again. Grows
+    /// while every restart finds the screen unchanged.
+    private var quietPatienceUs: UInt64 = 2_500_000
     /// When the viewer last said anything (it pings every second).
     private let lastHeard = Atomic<UInt64>(nowMicros())
     private var statSent = 0
@@ -232,13 +240,20 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
                     self.retryOrFail("capture: \(error.localizedDescription)")
                     return
                 }
-                // A fresh picture, also when nothing on the screen moves.
                 self.startedAt = nowMicros()
                 self.lastCallbackUs = self.startedAt
-                self.lastBuffer = nil
                 self.triedScreenshot = false
-                self.wantKey = true
                 self.restartAttempts = 0
+                // (The new capture's first frame may already have come in.)
+                if self.keepPicture && self.lastBuffer != nil {
+                    self.keepPicture = false
+                } else {
+                    // A fresh picture, also when nothing on the screen moves.
+                    self.keepPicture = false
+                    self.probing = false
+                    self.lastBuffer = nil
+                    self.wantKey = true
+                }
                 if self.restarting {
                     self.restarting = false
                 } else {
@@ -258,12 +273,18 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
             guard let self = self, !self.stopped else { return }
             self.wantKey = true
             self.watchFromUs = nowMicros()
+            self.quietPatienceUs = 2_500_000
         }
     }
 
-    private func restartCapture() {
+    /// `probe`: the capture is only suspected dead (it was silent). The
+    /// viewer keeps its picture, and gets a new one only if the screen turns
+    /// out to have changed.
+    private func restartCapture(probe: Bool = false) {
         guard !stopped, !restarting, encoder != nil else { return }
         restarting = true
+        probing = probe && lastBuffer != nil
+        keepPicture = probing
         if let old = stream {
             stream = nil
             try? old.removeStreamOutput(self, type: .screen)
@@ -395,6 +416,27 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
               let raw = info[.status] as? Int,
               SCFrameStatus(rawValue: raw) == .complete,
               let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        // After a pause the capture sometimes hands over the picture that is
+        // already on the viewer's screen (always after a restart for silence,
+        // and now and then by itself). Sending it again would start a second
+        // of sharpening for nothing, so it is compared first; that takes a
+        // fraction of a millisecond and only happens after a pause.
+        let now = lastCallbackUs
+        if probing || now &- lastCaptureUs > 300_000, let last = lastBuffer, VideoSession.samePicture(last, buffer) {
+            if probing {
+                // Silent because nothing moved. Look again later, and less often.
+                probing = false
+                quietPatienceUs = min(20_000_000, quietPatienceUs * 2)
+            }
+            return
+        }
+        if probing {
+            probing = false
+            quietPatienceUs = 2_500_000
+            logLine("video \(conn.id): capture had stopped reporting while the screen changed; restarted")
+        }
+        // A capture that has been reporting for a while is alive.
+        if now &- startedAt > 1_500_000 { quietPatienceUs = 2_500_000 }
         if let shown = info[.displayTime] as? UInt64 {
             let nowTicks = mach_absolute_time()
             if nowTicks > shown {
@@ -403,6 +445,32 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
             }
         }
         accept(buffer)
+    }
+
+    /// True if both hold the same picture, pixel for pixel.
+    private static func samePicture(_ a: CVPixelBuffer, _ b: CVPixelBuffer) -> Bool {
+        guard CVPixelBufferGetPixelFormatType(a) == CVPixelBufferGetPixelFormatType(b),
+              CVPixelBufferGetPlaneCount(a) == CVPixelBufferGetPlaneCount(b),
+              CVPixelBufferGetWidth(a) == CVPixelBufferGetWidth(b),
+              CVPixelBufferGetHeight(a) == CVPixelBufferGetHeight(b) else { return false }
+        guard CVPixelBufferLockBaseAddress(a, .readOnly) == kCVReturnSuccess else { return false }
+        defer { CVPixelBufferUnlockBaseAddress(a, .readOnly) }
+        guard CVPixelBufferLockBaseAddress(b, .readOnly) == kCVReturnSuccess else { return false }
+        defer { CVPixelBufferUnlockBaseAddress(b, .readOnly) }
+        let planes = max(1, CVPixelBufferGetPlaneCount(a))
+        let planar = CVPixelBufferIsPlanar(a)
+        for plane in 0..<planes {
+            let rows = planar ? CVPixelBufferGetHeightOfPlane(a, plane) : CVPixelBufferGetHeight(a)
+            let strideA = planar ? CVPixelBufferGetBytesPerRowOfPlane(a, plane) : CVPixelBufferGetBytesPerRow(a)
+            let strideB = planar ? CVPixelBufferGetBytesPerRowOfPlane(b, plane) : CVPixelBufferGetBytesPerRow(b)
+            guard let baseA = planar ? CVPixelBufferGetBaseAddressOfPlane(a, plane) : CVPixelBufferGetBaseAddress(a),
+                  let baseB = planar ? CVPixelBufferGetBaseAddressOfPlane(b, plane) : CVPixelBufferGetBaseAddress(b) else { return false }
+            // Both planes of this format hold one byte per pixel column
+            // (luma, then the two colour samples side by side).
+            let bytes = min(strideA, strideB, CVPixelBufferGetWidth(a))
+            for row in 0..<rows where memcmp(baseA + row * strideA, baseB + row * strideB, bytes) != 0 { return false }
+        }
+        return true
     }
 
     private func accept(_ buffer: CVPixelBuffer) {
@@ -639,18 +707,27 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
 
-        // ScreenCaptureKit reports on every refresh, also when nothing on the
-        // screen moves. Silence means the capture died without saying so
-        // (displays rearranged, lid closed, the Mac woke up): start it again.
-        let quietLimit: UInt64 = now - watchFromUs < 5_000_000 ? 1_200_000 : 2_500_000
+        // ScreenCaptureKit usually reports on every refresh, also when
+        // nothing on the screen moves. Silence can mean the capture died
+        // without saying so (displays rearranged, lid closed, the Mac woke
+        // up), so it is started again. But a display on which nothing at all
+        // happens goes silent too, every few seconds. That used to cost a
+        // full picture and a second of sharpening each time (measured on
+        // three still screens: 70 MB in 50 seconds, in bursts of up to
+        // 40 Mbit/s, for nothing). Now the viewer keeps its picture: the new
+        // capture's first frame is compared with it and only sent if the
+        // screen really changed, and the next look comes later each time.
+        let changed = now - watchFromUs < 5_000_000
+        let quietLimit: UInt64 = changed ? 1_200_000 : quietPatienceUs
         if stream != nil, !restarting, now - startedAt > 1_500_000, now - lastCallbackUs > quietLimit {
-            logLine("video \(conn.id): capture went quiet; restarting")
-            restartCapture()
+            if changed { logLine("video \(conn.id): capture went quiet; restarting") }
+            restartCapture(probe: !changed)
         }
 
         // A display that never produced a first frame (fully static at
         // connect): grab one directly so the client is not left on black.
-        if lastBuffer == nil, !triedScreenshot, now - startedAt > 900_000 {
+        // The same after a restart for silence, to have something to compare.
+        if lastBuffer == nil || probing, !triedScreenshot, now - startedAt > 900_000 {
             triedScreenshot = true
             grabFirstFrame()
         }
@@ -685,7 +762,15 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
             SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: config) { sample, _ in
                 guard let sample = sample, let buffer = CMSampleBufferGetImageBuffer(sample) else { return }
                 self.queue.async {
-                    if self.stopped || self.lastBuffer != nil { return }
+                    if self.stopped { return }
+                    if self.probing, let last = self.lastBuffer {
+                        self.probing = false
+                        if VideoSession.samePicture(last, buffer) {
+                            self.quietPatienceUs = min(20_000_000, self.quietPatienceUs * 2)
+                            return
+                        }
+                        self.quietPatienceUs = 2_500_000
+                    } else if self.lastBuffer != nil { return }
                     self.accept(buffer)
                 }
             }
@@ -843,6 +928,10 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.wantKey = true
                 self.trySubmit()
             }
+        case "k":
+            // Says nothing. The viewer sends it many times a second so that
+            // this connection never counts as idle (see the viewer).
+            break
         case "vs":
             // What the viewer itself measures, for the log.
             let delay = m.double("d") ?? 0, rtt = m.double("r") ?? 0, decode = m.double("dec") ?? 0

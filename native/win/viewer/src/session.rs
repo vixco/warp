@@ -339,7 +339,17 @@ pub fn run(shared: &Arc<Shared>, sink: &mut dyn Sink) -> Outcome {
 pub fn housekeeping(shared: Arc<Shared>) {
     let mut seconds = 0u32;
     while !shared.closed.load(Relaxed) {
-        std::thread::sleep(Duration::from_secs(1));
+        // Twenty times a second a few bytes go to the Mac, so the connection
+        // never counts as idle there. After an idle moment a sender starts
+        // slowly again: a frame of some tens of kilobytes then goes out in
+        // steps, each waiting for an acknowledgement, and a picture that
+        // changed after a pause arrived up to a quarter of a second late
+        // (seen in the Mac's log on every screen the pointer was not on).
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(50));
+            if shared.closed.load(Relaxed) { return; }
+            shared.send("{\"t\":\"k\"}");
+        }
         seconds += 1;
         shared.ping();
         let report = {
@@ -358,7 +368,7 @@ pub fn housekeeping(shared: Arc<Shared>) {
             });
             // The same figures for the Mac's log of the session.
             if s.frames > 0 {
-                shared.send(&format!("{{\"t\":\"vs\",\"d\":{},\"r\":{},\"dec\":{}}}", report["delay"], report["rtt"], report["decode"]));
+                shared.send(&format!("{{\"t\":\"vs\",\"d\":{},\"r\":{},\"dec\":{}}}", if s.fresh_delay_count > 0 { &report["fresh"] } else { &report["delay"] }, report["rtt"], report["decode"]));
             }
             s.frames = 0; s.bytes = 0; s.delay_sum = 0.0; s.delay_count = 0;
             s.fresh_delay_sum = 0.0; s.fresh_delay_count = 0; s.decode_sum = 0.0;

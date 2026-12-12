@@ -280,6 +280,10 @@ function disconnect() {
   window.warp.viewerDisconnect();
 }
 
+// A few bytes twenty times a second, so the Mac never sees this connection as
+// idle: after an idle moment its next frame would go out in slow steps.
+setInterval(() => send({ t: 'k' }), 50);
+
 setInterval(() => {
   send({ t: 'ping', c: performance.now() });
   // Still waiting for a full picture a second later: ask again. Without this
