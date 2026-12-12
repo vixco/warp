@@ -55,7 +55,14 @@ const server = net.createServer({ pauseOnConnect: true }, (client) => {
   });
   // This one connection is lost (the client asks again); the next ones are carried by the app.
   child.once('error', () => { if (!started) { giveUp('helper did not start'); client.destroy(); } });
-  child.stdout.once('data', () => { proven = true; failures = 0; });
+  // The helper's first line says the connection carries data; later lines are
+  // what the system measures on it, for the log.
+  const peer = String(client.remotePort || '');
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (text) => {
+    proven = true; failures = 0;
+    for (const line of String(text).split('\\n')) if (line.startsWith('tcp ')) parentPort.postMessage({ note: 'connection ' + peer + ': ' + line.slice(4) });
+  });
   child.once('exit', (code) => { if (code !== 0 && !proven && ++failures >= 2) giveUp('helper carried nothing'); });
 });
 server.on('error', (error) => parentPort.postMessage({ error: String(error && error.message || error) }));

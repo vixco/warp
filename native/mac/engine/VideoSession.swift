@@ -447,6 +447,25 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
         accept(buffer)
     }
 
+    /// A packet that is lost at the very end of a frame is only noticed by
+    /// the system when its resend timer runs out, about 230 ms later (seen in
+    /// the log of nearly every five seconds on screens with little going on:
+    /// slowest answer 230 to 250 ms). A packet that arrives after the gap
+    /// makes the other side report the gap at once, and the lost one is sent
+    /// again within a round trip. So a frame that nothing follows gets two
+    /// tiny messages behind it (viewers ignore them).
+    private var framesSent: UInt32 = 0
+    private func followUp() {
+        framesSent &+= 1
+        let mine = framesSent
+        for delay in [6, 25] {
+            queue.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak self] in
+                guard let self = self, !self.stopped, self.framesSent == mine else { return }
+                self.conn.sendJSON(["t": "z"])
+            }
+        }
+    }
+
     /// True if both hold the same picture, pixel for pixel.
     private static func samePicture(_ a: CVPixelBuffer, _ b: CVPixelBuffer) -> Bool {
         guard CVPixelBufferGetPixelFormatType(a) == CVPixelBufferGetPixelFormatType(b),
@@ -645,6 +664,7 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.conn.sendBinary(frame)
                 self.queue.async {
                     self.frameLeftEncoder()
+                    self.followUp()
                     if self.firstSentUs == 0 { self.firstSentUs = finished }
                     self.sentAtUs[Int(mySeq & 255)] = finished
                     self.sentSize[Int(mySeq & 255)] = size

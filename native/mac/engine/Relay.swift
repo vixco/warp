@@ -44,6 +44,39 @@ private func pump(from: Int32, to: Int32, first: (() -> Void)?) -> Bool {
     }
 }
 
+/// What the system itself knows about the connection to the client, for the
+/// log of a session: packets it had to send again, what is still waiting to
+/// go out, how long a round trip takes. Looked at five times a second,
+/// written every five seconds (only for a connection that carried something).
+private func watchLink() {
+    var lastSent: UInt64 = 0, lastResentPackets: UInt64 = 0, lastResentBytes: UInt64 = 0
+    var smallestWindow = UInt32.max, mostWaiting: UInt32 = 0, longestTrip: UInt32 = 0, longestTimer: UInt32 = 0
+    var looks = 0
+    while true {
+        usleep(200_000)
+        var info = tcp_connection_info()
+        var length = socklen_t(MemoryLayout<tcp_connection_info>.size)
+        guard getsockopt(relayClient, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &length) == 0 else { return }
+        smallestWindow = min(smallestWindow, info.tcpi_snd_cwnd)
+        mostWaiting = max(mostWaiting, info.tcpi_snd_sbbytes)
+        longestTrip = max(longestTrip, info.tcpi_rttcur)
+        longestTimer = max(longestTimer, info.tcpi_rto)
+        looks += 1
+        guard looks >= 25 else { continue }
+        let sent = info.tcpi_txbytes &- lastSent
+        let resentPackets = info.tcpi_txretransmitpackets &- lastResentPackets
+        let resentBytes = info.tcpi_txretransmitbytes &- lastResentBytes
+        if sent > 100_000 || resentPackets > 0 {
+            let line = String(format: "tcp %.1f Mbit/s: %llu packets sent again (%llu KB), at most %u KB waiting to go out, round trip %u ms (longest %u), resend timer up to %u ms, smallest sending window %u KB\n",
+                              Double(sent) * 8 / 5_000_000, resentPackets, resentBytes / 1024, mostWaiting / 1024,
+                              info.tcpi_srtt, longestTrip, longestTimer, smallestWindow / 1024)
+            _ = line.withCString { write(1, $0, strlen($0)) }
+        }
+        lastSent = info.tcpi_txbytes; lastResentPackets = info.tcpi_txretransmitpackets; lastResentBytes = info.tcpi_txretransmitbytes
+        smallestWindow = .max; mostWaiting = 0; longestTrip = 0; longestTimer = 0; looks = 0
+    }
+}
+
 /// Runs the relay and never returns, if this process was started as one.
 func runRelayIfAsked() {
     let args = CommandLine.arguments
@@ -95,11 +128,14 @@ func runRelayIfAsked() {
     down.start()
     let up = Thread {
         // Tells the app this connection carries data (one byte on stdout).
-        let any = pump(from: relayClient, to: engine, first: { var ok: UInt8 = 49; _ = write(1, &ok, 1) })
+        let any = pump(from: relayClient, to: engine, first: { _ = "1\n".withCString { write(1, $0, 2) } })
         finish(any ? 0 : 3)
     }
     up.qualityOfService = .userInteractive
     up.name = "warp.relay.up"
     up.start()
+    let watcher = Thread { watchLink() }
+    watcher.qualityOfService = .utility
+    watcher.start()
     while true { sleep(3600) }
 }
