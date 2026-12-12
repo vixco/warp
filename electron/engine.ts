@@ -7,7 +7,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as net from 'net';
 import { Worker } from 'worker_threads';
-import { app, powerMonitor } from 'electron';
+import { app, powerMonitor, systemPreferences } from 'electron';
 
 export interface MonitorSpec {
   w: number;
@@ -194,6 +194,12 @@ export class HostEngine {
         resolve(message);
       } else if (message.ev === 'log') {
         console.log('[engine]', message.msg);
+      } else if (message.ev === 'mic-arriving') {
+        // The client's microphone is about to be played into a sound input
+        // device on this Mac; macOS wants the user's permission for that once.
+        if (systemPreferences.getMediaAccessStatus('microphone') === 'not-determined') {
+          void systemPreferences.askForMediaAccess('microphone');
+        }
       } else {
         this.onEvent?.(message);
       }

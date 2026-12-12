@@ -111,13 +111,21 @@ function createDecoder() {
 }
 
 function present(frame: VideoFrame) {
+  const sequence = inFlight.get(frame.timestamp);
+  inFlight.delete(frame.timestamp);
+  // After a hold-up on the network a handful of frames arrive at once. Only
+  // the newest is worth drawing; the others are passed over (and still
+  // reported, so the Mac knows this computer is catching up).
+  if ((decoder?.decodeQueueSize ?? 0) > 2) {
+    frame.close();
+    if (sequence !== undefined) send({ t: 'a', s: sequence, q: decoder?.decodeQueueSize ?? 0 });
+    return;
+  }
   if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
     canvas.width = frame.displayWidth;
     canvas.height = frame.displayHeight;
   }
   context.drawImage(frame, 0, 0);
-  const sequence = inFlight.get(frame.timestamp);
-  inFlight.delete(frame.timestamp);
   if (clockOffset !== null) {
     const delay = performance.now() + clockOffset - frame.timestamp / 1000;
     if (delay > -5 && delay < 2000) { stats.delaySum += delay; stats.delayCount += 1; }
@@ -143,9 +151,9 @@ function onVideo(buffer: ArrayBuffer) {
   if (waitingForKey) {
     if (!isKey) { requestKey(); return; }
     waitingForKey = false;
-  } else if (decoder.decodeQueueSize > 8) {
-    // The decoder fell behind: skip ahead to a fresh picture instead of
-    // showing a growing backlog late.
+  } else if (decoder.decodeQueueSize > 30) {
+    // The decoder is hopelessly behind (a short backlog is simply decoded,
+    // see present): skip ahead to a fresh picture.
     waitingForKey = true;
     inFlight.clear();
     requestKey();
@@ -250,7 +258,12 @@ function disconnect() {
   window.warp.viewerDisconnect();
 }
 
-setInterval(() => send({ t: 'ping', c: performance.now() }), 1000);
+setInterval(() => {
+  send({ t: 'ping', c: performance.now() });
+  // Still waiting for a full picture a second later: ask again. Without this
+  // a request that got lost would leave the screen standing still for good.
+  if (waitingForKey && firstFrameShown) { lastKeyRequest = 0; requestKey(); }
+}, 1000);
 setInterval(() => {
   stats.fps = stats.frames;
   stats.mbps = stats.bytes * 8 / 1_000_000;

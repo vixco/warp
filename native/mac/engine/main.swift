@@ -244,6 +244,7 @@ final class Engine {
     /// Leaves the Mac as it was found, then exits (which removes the displays).
     func shutdown() -> Never {
         audio.setHostMuted(false)
+        audio.mic.restoreInput()
         lid.restore()
         _exit(0)
     }

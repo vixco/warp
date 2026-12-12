@@ -224,17 +224,37 @@ final class AudioHub: NSObject, SCStreamOutput, SCStreamDelegate {
 /// driver. If such a loopback device exists it is used automatically;
 /// otherwise the microphone stream is simply not played (playing it out of the
 /// Mac's speakers would help nobody).
+///
+/// While the client's microphone is arriving, that device is also made the
+/// Mac's input, so apps that listen to "the microphone" hear the client
+/// without anybody choosing a device; the Mac's own choice returns afterwards.
 final class MicPlayer {
     private let queue = DispatchQueue(label: "warp.mic", qos: .userInteractive)
-    private var engine: AVAudioEngine?
-    private var player: AVAudioPlayerNode?
-    private let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000,
-                                       channels: 1, interleaved: false)!
-    private var queued = 0
+    /// A plain output unit tied to the one device. (AVAudioEngine silently
+    /// moves to the Mac's speakers whenever the default devices change, which
+    /// is exactly what happens when ours becomes the Mac's input.)
+    private var unit: AudioUnit?
+    private let ring = MicRing()
     private let target = Atomic<(id: AudioDeviceID, name: String)?>(nil)
     private static let loopbackNames = ["warp microphone", "blackhole", "loopback", "vb-cable", "soundflower"]
 
-    init() { target.set(MicPlayer.findLoopbackDevice()) }
+    /// The input the Mac was using before ours stood in for it.
+    private var previousInput: AudioDeviceID = 0
+    private var standingIn: AudioDeviceID = 0
+    private static let savedInputKey = "inputBeforeClientMicrophone"
+
+    init() {
+        target.set(MicPlayer.findLoopbackDevice())
+        // A previous run that ended abruptly may have left our device as the
+        // Mac's input: give the Mac its own microphone back.
+        if let uid = UserDefaults.standard.string(forKey: MicPlayer.savedInputKey) {
+            UserDefaults.standard.removeObject(forKey: MicPlayer.savedInputKey)
+            if let device = target.get(), MicPlayer.defaultInput() == device.id,
+               let previous = MicPlayer.device(uid: uid) {
+                MicPlayer.setDefaultInput(previous)
+            }
+        }
+    }
 
     var targetName: String? { return target.get()?.name }
 
@@ -245,53 +265,180 @@ final class MicPlayer {
 
     private func enqueue(_ data: Data) {
         guard let device = target.get() else { return }
-        if engine == nil && !start(device: device.id) { return }
-        guard let player = player else { return }
-        // Bound the backlog: a late burst is dropped rather than played late.
-        if queued > 6 { return }
-        let frames = (data.count - 4) / 2
-        guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
-              let out = buffer.floatChannelData?[0] else { return }
-        buffer.frameLength = AVAudioFrameCount(frames)
-        data.withUnsafeBytes { raw in
-            for i in 0..<frames {
-                let v = raw.loadUnaligned(fromByteOffset: 4 + i * 2, as: Int16.self)
-                out[i] = Float(Int16(littleEndian: v)) / 32768
+        if unit == nil {
+            // After a failure, try again once a second rather than per packet.
+            let now = Date.timeIntervalSinceReferenceDate
+            guard now >= retryAt else { return }
+            if !announced {
+                // macOS may want the user's say before the app touches sound
+                // input devices; the app asks for it when this arrives.
+                announced = true
+                emit(["ev": "mic-arriving"])
             }
+            if let problem = start(device: device.id) {
+                retryAt = now + 1
+                if problem != lastProblem {
+                    lastProblem = problem
+                    logLine("microphone: cannot play into \(device.name): \(problem)")
+                }
+                return
+            }
+            lastProblem = ""
         }
-        queued += 1
-        player.scheduleBuffer(buffer) { [weak self] in
-            self?.queue.async { self?.queued -= 1 }
-        }
+        ring.push(data)
     }
 
-    private func start(device: AudioDeviceID) -> Bool {
-        let e = AVAudioEngine()
-        let p = AVAudioPlayerNode()
-        guard let unit = e.outputNode.audioUnit else { return false }
+    private var retryAt: TimeInterval = 0
+    private var lastProblem = ""
+    private var announced = false
+    /// Returns nil when the player runs, otherwise what went wrong.
+    private func start(device: AudioDeviceID) -> String? {
+        var description = AudioComponentDescription(
+            componentType: kAudioUnitType_Output, componentSubType: kAudioUnitSubType_HALOutput,
+            componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0)
+        guard let component = AudioComponentFindNext(nil, &description) else { return "no output unit" }
+        var created: AudioUnit?
+        guard AudioComponentInstanceNew(component, &created) == noErr, let u = created else { return "no output unit" }
+
+        func fail(_ what: String, _ status: OSStatus) -> String {
+            AudioComponentInstanceDispose(u)
+            return "\(what) (\(status))"
+        }
         var id = device
-        let status = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice,
-                                          kAudioUnitScope_Global, 0, &id,
-                                          UInt32(MemoryLayout<AudioDeviceID>.size))
-        guard status == noErr else { return false }
-        e.attach(p)
-        e.connect(p, to: e.mainMixerNode, format: format)
-        do { try e.start() } catch { return false }
-        p.play()
-        engine = e
-        player = p
-        queued = 0
-        return true
+        var status = AudioUnitSetProperty(u, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                          &id, UInt32(MemoryLayout<AudioDeviceID>.size))
+        guard status == noErr else { return fail("the device refused", status) }
+
+        // What we hand over: 48 kHz, two identical channels. The unit converts
+        // to whatever the device itself runs at.
+        var format = AudioStreamBasicDescription(
+            mSampleRate: 48000, mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
+            mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4, mChannelsPerFrame: 2,
+            mBitsPerChannel: 32, mReserved: 0)
+        status = AudioUnitSetProperty(u, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0,
+                                      &format, UInt32(MemoryLayout<AudioStreamBasicDescription>.size))
+        guard status == noErr else { return fail("the format was refused", status) }
+
+        var callback = AURenderCallbackStruct(
+            inputProc: { context, _, _, _, frames, data in
+                guard let data = data else { return noErr }
+                let ring = Unmanaged<MicRing>.fromOpaque(context).takeUnretainedValue()
+                let buffers = UnsafeMutableAudioBufferListPointer(data)
+                guard let first = buffers.first?.mData?.assumingMemoryBound(to: Float.self) else { return noErr }
+                ring.pull(into: first, frames: Int(frames))
+                for i in 1..<max(1, buffers.count) {
+                    if let other = buffers[i].mData { memcpy(other, first, Int(frames) * MemoryLayout<Float>.size) }
+                }
+                return noErr
+            },
+            inputProcRefCon: Unmanaged.passUnretained(ring).toOpaque())
+        status = AudioUnitSetProperty(u, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0,
+                                      &callback, UInt32(MemoryLayout<AURenderCallbackStruct>.size))
+        guard status == noErr else { return fail("no render callback", status) }
+        status = AudioUnitInitialize(u)
+        guard status == noErr else { return fail("could not prepare the device", status) }
+        ring.clear()
+        status = AudioOutputUnitStart(u)
+        guard status == noErr else {
+            AudioUnitUninitialize(u)
+            return fail("could not start the device", status)
+        }
+        unit = u
+        standIn(device)
+        return nil
+    }
+
+    private func tearDown() {
+        guard let u = unit else { return }
+        unit = nil
+        AudioOutputUnitStop(u)
+        AudioUnitUninitialize(u)
+        AudioComponentInstanceDispose(u)
+        ring.clear()
     }
 
     func stop() {
         queue.async { [weak self] in
-            self?.player?.stop()
-            self?.engine?.stop()
-            self?.player = nil
-            self?.engine = nil
-            self?.queued = 0
+            self?.tearDown()
+            self?.standDown()
+            self?.announced = false
+            // A packet still on its way must not start everything again.
+            self?.retryAt = Date.timeIntervalSinceReferenceDate + 0.5
         }
+    }
+
+    /// For the moment the engine exits: give the Mac its input back right now.
+    func restoreInput() {
+        queue.sync { standDown() }
+    }
+
+    private func standIn(_ device: AudioDeviceID) {
+        guard standingIn == 0, let current = MicPlayer.defaultInput(), current != device else { return }
+        guard MicPlayer.setDefaultInput(device) else { return }
+        previousInput = current
+        standingIn = device
+        if let uid = MicPlayer.uid(of: current) {
+            UserDefaults.standard.set(uid, forKey: MicPlayer.savedInputKey)
+        }
+        logLine("microphone: the Mac now listens to the client")
+    }
+
+    private func standDown() {
+        guard standingIn != 0 else { return }
+        // Only undo our own change: if someone picked another input meanwhile, it stays.
+        if MicPlayer.defaultInput() == standingIn { MicPlayer.setDefaultInput(previousInput) }
+        standingIn = 0
+        previousInput = 0
+        UserDefaults.standard.removeObject(forKey: MicPlayer.savedInputKey)
+    }
+
+    private static var defaultInputAddress = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDefaultInputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain)
+
+    private static func defaultInput() -> AudioDeviceID? {
+        var device: AudioDeviceID = 0
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &defaultInputAddress,
+                                         0, nil, &size, &device) == noErr, device != 0 else { return nil }
+        return device
+    }
+
+    @discardableResult
+    private static func setDefaultInput(_ device: AudioDeviceID) -> Bool {
+        var id = device
+        return AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &defaultInputAddress, 0, nil,
+                                          UInt32(MemoryLayout<AudioDeviceID>.size), &id) == noErr
+    }
+
+    private static func uid(of device: AudioDeviceID) -> String? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var uid: CFString = "" as CFString
+        var size = UInt32(MemoryLayout<CFString>.size)
+        let status = withUnsafeMutablePointer(to: &uid) {
+            AudioObjectGetPropertyData(device, &address, 0, nil, &size, $0)
+        }
+        return status == noErr ? uid as String : nil
+    }
+
+    private static func device(uid: String) -> AudioDeviceID? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyTranslateUIDToDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var name = uid as CFString
+        var device: AudioDeviceID = 0
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = withUnsafeMutablePointer(to: &name) {
+            AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address,
+                                       UInt32(MemoryLayout<CFString>.size), $0, &size, &device)
+        }
+        return status == noErr && device != 0 ? device : nil
     }
 
     private static func findLoopbackDevice() -> (id: AudioDeviceID, name: String)? {
@@ -330,5 +477,62 @@ final class MicPlayer {
             }
         }
         return nil
+    }
+}
+
+/// The client's microphone on its way to the device: a short queue that the
+/// network fills and the sound device empties.
+final class MicRing {
+    private var lock = os_unfair_lock()
+    private var samples = [Float](repeating: 0, count: 48000)
+    private var read = 0
+    private var count = 0
+    private var primed = false
+
+    /// `data`: 4 header bytes, then 16-bit mono samples at 48 kHz.
+    func push(_ data: Data) {
+        let frames = (data.count - 4) / 2
+        guard frames > 0 else { return }
+        os_unfair_lock_lock(&lock); defer { os_unfair_lock_unlock(&lock) }
+        // More than 200 ms waiting: drop the oldest rather than talk late.
+        if count + frames > 9600 {
+            let drop = min(count, count + frames - 2880)
+            read = (read + drop) % samples.count
+            count -= drop
+        }
+        var write = (read + count) % samples.count
+        data.withUnsafeBytes { raw in
+            for i in 0..<frames {
+                let v = raw.loadUnaligned(fromByteOffset: 4 + i * 2, as: Int16.self)
+                samples[write] = Float(Int16(littleEndian: v)) / 32768
+                write = (write + 1) % samples.count
+            }
+        }
+        count += frames
+    }
+
+    /// Called by the sound device; fills with silence while there is too little.
+    func pull(into out: UnsafeMutablePointer<Float>, frames: Int) {
+        os_unfair_lock_lock(&lock); defer { os_unfair_lock_unlock(&lock) }
+        // Start once 40 ms is waiting, so uneven arrival does not make gaps.
+        if !primed {
+            if count < 1920 { for i in 0..<frames { out[i] = 0 }; return }
+            primed = true
+        }
+        let take = min(frames, count)
+        for i in 0..<take {
+            out[i] = samples[read]
+            read = (read + 1) % samples.count
+        }
+        count -= take
+        if take < frames {
+            for i in take..<frames { out[i] = 0 }
+            primed = false
+        }
+    }
+
+    func clear() {
+        os_unfair_lock_lock(&lock); defer { os_unfair_lock_unlock(&lock) }
+        read = 0; count = 0; primed = false
     }
 }

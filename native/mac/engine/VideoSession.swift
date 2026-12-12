@@ -61,8 +61,12 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var timer: DispatchSourceTimer?
 
     // Adaptive bitrate.
-    private var congestedTicks = 0
-    private var cleanTicks = 0
+    private var lastCongestedUs: UInt64 = 0
+    private var lastCutUs: UInt64 = 0
+    /// The rate at which the link last choked.
+    private var ceiling = 0
+    private var lastAckUs: UInt64 = 0
+    private var ackPatienceUs: UInt64 = 1_000_000
 
     // Rolling statistics.
     private var statCaptured = 0
@@ -368,7 +372,8 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
     // MARK: - Encode + send
 
     private func congested() -> Bool {
-        if conn.pendingBytes > 1_500_000 { return true }
+        // More than about 80 ms of picture still waiting to leave this Mac.
+        if conn.pendingBytes > max(200_000, (encoder?.bitrate ?? targetBitrate) / 100) { return true }
         if clientDecodeQueue > 4 { return true }
         if everAcked {
             let outstanding = Int(seq &- ackedSeq)
@@ -420,7 +425,7 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
         if congested() {
             pendingLatest = true
             statDropped += 1
-            congestedTicks += 1
+            backOff(now)
             return
         }
         pendingLatest = false
@@ -524,7 +529,21 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
             grabFirstFrame()
         }
 
-        if tickCount % 25 == 0 { adaptBitrate() }
+        // Frames went out and for a second nothing came back: whatever was on
+        // its way never reached the screen (the viewer skipped ahead, or
+        // started its decoder again). Waiting for those acknowledgements
+        // would freeze this display for good; begin again with a full picture.
+        let lastSign = max(lastAckUs, lastSubmitUs)
+        if everAcked, seq != ackedSeq, now > lastSign, now - lastSign > ackPatienceUs {
+            ackedSeq = seq
+            clientDecodeQueue = 0
+            wantKey = true
+            // A viewer that stays silent is asked less and less often.
+            ackPatienceUs = min(8_000_000, ackPatienceUs * 2)
+            trySubmit()
+        }
+
+        if tickCount % 5 == 0 { recoverBitrate(now) }
         if now - lastStatsUs >= 1_000_000 { reportStats(now: now) }
     }
 
@@ -545,21 +564,28 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    /// Backs the bitrate off while the link cannot keep up and restores it
-    /// gradually once it can. On a healthy LAN this never moves.
-    private func adaptBitrate() {
-        guard let encoder = encoder else { return }
-        if congestedTicks > 0 {
-            cleanTicks = 0
-            let lowered = max(4_000_000, Int(Double(encoder.bitrate) * 0.75))
-            encoder.setBitrate(lowered)
-        } else {
-            cleanTicks += 1
-            if cleanTicks >= 6, encoder.bitrate < targetBitrate {
-                encoder.setBitrate(min(targetBitrate, Int(Double(encoder.bitrate) * 1.2)))
-            }
-        }
-        congestedTicks = 0
+    /// The link (or the viewer) cannot keep up right now: spend fewer bits at
+    /// once, so the backlog is gone in a few frames instead of a few seconds.
+    private func backOff(_ now: UInt64) {
+        lastCongestedUs = now
+        guard let encoder = encoder, now &- lastCutUs > 250_000 else { return }
+        lastCutUs = now
+        ceiling = encoder.bitrate
+        encoder.setBitrate(max(4_000_000, Int(Double(encoder.bitrate) * 0.7)))
+    }
+
+    /// Back up after a second without trouble: quickly to just under the rate
+    /// that choked, carefully beyond it. A link that has been fine for a while
+    /// gets the benefit of the doubt. On a healthy LAN none of this ever moves.
+    private func recoverBitrate(_ now: UInt64) {
+        guard let encoder = encoder, encoder.bitrate < targetBitrate,
+              now &- lastCongestedUs > 1_000_000 else { return }
+        if ceiling == 0 || now &- lastCongestedUs > 6_000_000 { ceiling = targetBitrate }
+        let near = Int(Double(ceiling) * 0.9)
+        let next = encoder.bitrate < near
+            ? min(near, Int(Double(encoder.bitrate) * 1.08) + 1)
+            : Int(Double(encoder.bitrate) * 1.004) + 1
+        encoder.setBitrate(min(targetBitrate, next))
     }
 
     private func reportStats(now: UInt64) {
@@ -597,15 +623,25 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
             let q = m.int("q") ?? 0
             queue.async { [weak self] in
                 guard let self = self else { return }
-                self.ackedSeq = s
+                // Only ever forwards: a late acknowledgement of an older frame
+                // must not make newer ones look unseen.
+                if !self.everAcked || Int32(bitPattern: s &- self.ackedSeq) > 0 { self.ackedSeq = s }
                 self.everAcked = true
                 self.clientDecodeQueue = q
+                self.lastAckUs = nowMicros()
+                self.ackPatienceUs = 1_000_000
                 if self.pendingLatest { self.trySubmit() }
             }
         case "key":
             queue.async { [weak self] in
-                self?.wantKey = true
-                self?.trySubmit()
+                guard let self = self else { return }
+                // The viewer threw away what it had and waits for a full
+                // picture: nothing sent before this will be acknowledged.
+                self.ackedSeq = self.seq
+                self.clientDecodeQueue = 0
+                self.lastAckUs = nowMicros()
+                self.wantKey = true
+                self.trySubmit()
             }
         case "cfg":
             queue.async { [weak self] in self?.reconfigure(m) }
