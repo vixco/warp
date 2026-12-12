@@ -63,7 +63,6 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
 
     // Adaptive bitrate.
     private var lastCongestedUs: UInt64 = 0
-    private var lastCutUs: UInt64 = 0
     /// The rate at which the link last choked.
     private var ceiling = 0
     /// What moving pictures are encoded at right now (the target, or less
@@ -81,6 +80,41 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastStampedCaptureUs: UInt64 = 0
     private var lastAckUs: UInt64 = 0
     private var ackPatienceUs: UInt64 = 1_000_000
+
+    // How the link is doing, read from how long the viewer takes to answer.
+    //
+    // What leaves this Mac first waits in buffers that hold megabytes (the
+    // kernel's, the Wi-Fi's) before anything here can see it backing up. Sent
+    // into a link that carries less than the picture needs, a quarter of a
+    // second of video was waiting in there (measured at 25 Mbit/s: 200 ms
+    // behind, 300 at worst). The only early sign is the viewer's answer
+    // arriving later than it does on an empty link, so that is what holds
+    // frames back.
+    /// When each frame left for the viewer, by sequence number (0: not yet).
+    private var sentAtUs = [UInt64](repeating: 0, count: 256)
+    private var sentSize = [Int](repeating: 0, count: 256)
+    /// The shortest recent time from sending a frame to hearing it was shown.
+    private var answerBaseUs: UInt64 = 0
+    private var answerBaseNextUs = UInt64.max
+    private var answerBaseSinceUs: UInt64 = 0
+    /// The newest frame had to wait for the link (not for the encoder).
+    private var heldByLink = false
+    private var windowSent = 0
+    private var windowCaptured = 0
+    /// Captured frames that were never sent because the link was not ready.
+    private var windowLost = 0
+    private var windowAnswered = 0
+    private var windowAnsweredBytes = 0
+    private var lossyWindows = 0
+    private var stalledWindows = 0
+    /// What got through in each of the last five windows (bits a second).
+    private var delivered = [Int](repeating: 0, count: 5)
+    private var deliveredAt = 0
+    // For the log.
+    private var logSinceUs: UInt64 = 0
+    private var logSent = 0, logCaptured = 0, logBytes = 0, logHeld = 0, logCuts = 0
+    private var logAnswerSumUs: UInt64 = 0, logAnswerMaxUs: UInt64 = 0, logAnswerN = 0
+    private var viewerDelayMs = 0.0, viewerRttMs = 0.0
 
     // Rolling statistics.
     private var statCaptured = 0
@@ -375,6 +409,11 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
         lastCaptureUs = now
         refineCount = 0
         statCaptured += 1
+        logCaptured += 1
+        windowCaptured += 1
+        // The frame before this one was still waiting for the link: it is
+        // never going to be shown.
+        if pendingLatest && heldByLink { windowLost += 1; logHeld += 1 }
         setBoosted(false)
         trySubmit()
     }
@@ -397,8 +436,38 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
         if everAcked {
             let outstanding = Int(seq &- ackedSeq)
             if outstanding > max(4, Int(fps * 0.06)) { return true }
+            // The oldest frame not yet answered has been out longer than an
+            // answer takes on an empty link, plus some room for the link's
+            // ordinary unevenness: what was sent is queueing up somewhere.
+            if outstanding > 0, outstanding < 256, answerBaseUs > 0 {
+                let oldest = sentAtUs[Int((ackedSeq &+ 1) & 255)]
+                let now = nowMicros()
+                // (Out far longer than that: its answer got lost rather than
+                // delayed, and the count above is the limit.)
+                if oldest != 0, now > oldest {
+                    let late = now - oldest
+                    if late > answerBaseUs + lateRoomUs, late < answerBaseUs + 300_000 { return true }
+                }
+            }
         }
         return false
+    }
+
+    /// How much later than usual an answer may be before frames are held.
+    private var lateRoomUs: UInt64 { return max(20_000, UInt64(2_500_000 / max(1, fps))) }
+
+    private func noteAnswer(sentToAnswerUs d: UInt64, now: UInt64) {
+        if d < answerBaseNextUs { answerBaseNextUs = d }
+        if answerBaseUs == 0 || d < answerBaseUs { answerBaseUs = d }
+        // The base is the lowest of the last five to ten seconds, so it follows
+        // a link (or a viewer) that became slower for good.
+        if now &- answerBaseSinceUs > 5_000_000 {
+            if answerBaseNextUs != .max { answerBaseUs = answerBaseNextUs }
+            answerBaseNextUs = .max
+            answerBaseSinceUs = now
+        }
+        logAnswerSumUs += d; logAnswerN += 1
+        if d > logAnswerMaxUs { logAnswerMaxUs = d }
     }
 
     /// True for a display the pointer is not on, when there is more than one.
@@ -444,10 +513,11 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
         if congested() {
             pendingLatest = true
             statDropped += 1
-            backOff(now)
+            heldByLink = true
             return
         }
         pendingLatest = false
+        heldByLink = false
         submit(buffer, captureUs: lastCaptureUs)
     }
 
@@ -459,6 +529,7 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
         engine.encoderBusy.mutate { $0 += 1 }
         seq &+= 1
         let mySeq = seq
+        sentAtUs[Int(mySeq & 255)] = 0
         let key = wantKey
         wantKey = false
         let submitted = nowMicros()
@@ -490,6 +561,11 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.queue.async {
                     self.frameLeftEncoder()
                     if self.firstSentUs == 0 { self.firstSentUs = finished }
+                    self.sentAtUs[Int(mySeq & 255)] = finished
+                    self.sentSize[Int(mySeq & 255)] = size
+                    self.windowSent += 1
+                    self.logSent += 1
+                    self.logBytes += size
                     self.statSent += 1
                     self.statBytes += size
                     self.statEncodeUs += UInt64(encodeUs)
@@ -531,7 +607,10 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
             refineCount += 1
             // The first pass comes at the ordinary rate, so anything that
             // changes more than a few times a second never reaches the rest.
-            setBoosted(refineCount >= 2 && !compatible && rateNow >= targetBitrate)
+            // And only on a link that has had no trouble for a while: on a
+            // slow one a big pass would be in the way when motion resumes.
+            setBoosted(refineCount >= 2 && !compatible && rateNow >= targetBitrate
+                       && now &- lastCongestedUs > 10_000_000)
             trySubmit()
         }
 
@@ -574,6 +653,8 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
         }
 
         if tickCount % 5 == 0 { recoverBitrate(now) }
+        if tickCount % 10 == 0 { judgeLink(now) }
+        if now &- logSinceUs >= 5_000_000 { logLink(now) }
         if now - lastStatsUs >= 1_000_000 { reportStats(now: now) }
     }
 
@@ -609,31 +690,74 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
         encoder?.setBitrate(on ? max(rateNow, stillBitrate) : rateNow)
     }
 
-    /// The link (or the viewer) cannot keep up right now: spend fewer bits at
-    /// once, so the backlog is gone in a few frames instead of a few seconds.
-    private func backOff(_ now: UInt64) {
+    /// Every 200 ms: did the link keep up?
+    ///
+    /// Two different things go wrong. A link that carries less than the
+    /// picture needs keeps answering, but a good part of the frames never
+    /// leave: then spend fewer bits, so more frames fit through. A link that
+    /// stands still for a moment (Wi-Fi does that) answers nothing at all and
+    /// then carries everything again: then holding the frames back is enough,
+    /// and cutting the rate would only make the picture worse for seconds
+    /// (measured with a quarter-second stall every two seconds: the rate sank
+    /// from 119 to 16 Mbit/s and stayed there).
+    private func judgeLink(_ now: UInt64) {
+        let waiting = everAcked && seq != ackedSeq
+        let stalled = windowAnswered == 0 && waiting && heldByLink
+        let lossy = windowAnswered > 0 && windowCaptured >= 4 && windowLost * 4 > windowCaptured
+        delivered[deliveredAt] = windowAnsweredBytes * 8 * 5
+        deliveredAt = (deliveredAt + 1) % delivered.count
+        windowSent = 0; windowCaptured = 0; windowLost = 0; windowAnswered = 0; windowAnsweredBytes = 0
+        lossyWindows = lossy ? lossyWindows + 1 : 0
+        stalledWindows = stalled ? stalledWindows + 1 : 0
+        // Twice in a row: the windows a stall begins and ends in look lossy too.
+        guard lossyWindows >= 2 || stalledWindows >= 3, let encoder = encoder else { return }
+        // The first cut of a bad spell remembers where the link choked.
+        if now &- lastCongestedUs > 1_500_000 { ceiling = rateNow }
         lastCongestedUs = now
-        guard let encoder = encoder, now &- lastCutUs > 250_000 else { return }
-        lastCutUs = now
-        ceiling = rateNow
-        rateNow = max(4_000_000, Int(Double(rateNow) * 0.7))
+        // Never far below what demonstrably got through in the last second.
+        let carried = Int(Double(delivered.max() ?? 0) * 0.7)
+        let next = max(4_000_000, min(rateNow, max(Int(Double(rateNow) * 0.8), carried)))
+        guard next != rateNow else { return }
+        rateNow = next
+        logCuts += 1
         boosted = false
         encoder.setBitrate(rateNow)
     }
 
-    /// Back up after a second without trouble: quickly to just under the rate
-    /// that choked, carefully beyond it. A link that has been fine for a while
-    /// gets the benefit of the doubt. On a healthy LAN none of this ever moves.
+    /// Back up after a moment without trouble: quickly to just under the rate
+    /// that choked, carefully beyond it. A hiccup (the link stood still for a
+    /// moment, then carried everything again) is over within a second; a link
+    /// that really carries less keeps the rate just under what it carries.
+    /// On a healthy network none of this ever moves.
     private func recoverBitrate(_ now: UInt64) {
         guard let encoder = encoder, rateNow < targetBitrate,
-              now &- lastCongestedUs > 1_000_000 else { return }
+              now &- lastCongestedUs > 400_000 else { return }
         if ceiling == 0 || now &- lastCongestedUs > 6_000_000 { ceiling = targetBitrate }
-        let near = Int(Double(ceiling) * 0.9)
+        let near = Int(Double(ceiling) * 0.85)
         let next = rateNow < near
             ? min(near, Int(Double(rateNow) * 1.08) + 1)
-            : Int(Double(rateNow) * 1.004) + 1
+            : Int(Double(rateNow) * 1.005) + 1
         rateNow = min(targetBitrate, next)
         if !boosted { encoder.setBitrate(rateNow) }
+    }
+
+    /// A line every five seconds while the picture moves, so a session that
+    /// felt slow can be looked into afterwards.
+    private func logLink(_ now: UInt64) {
+        let seconds = Double(now &- logSinceUs) / 1_000_000
+        if logSinceUs != 0, logSent >= 25, seconds > 0 {
+            let answer = logAnswerN > 0 ? Double(logAnswerSumUs) / Double(logAnswerN) / 1000 : 0
+            var line = String(format: "video %d (%dx%d): %.0f of %.0f frames/s sent, %.1f Mbit/s (aiming at %.0f of %.0f), answered after %.0f ms (fastest %.0f, slowest %.0f), %d frames skipped for the link, %d rate cuts",
+                              conn.id, width, height, Double(logSent) / seconds, Double(logCaptured) / seconds,
+                              Double(logBytes) * 8 / seconds / 1_000_000, Double(rateNow) / 1_000_000,
+                              Double(targetBitrate) / 1_000_000, answer, Double(answerBaseUs) / 1000,
+                              Double(logAnswerMaxUs) / 1000, logHeld, logCuts)
+            if viewerDelayMs > 0 { line += String(format: "; viewer: %.0f ms behind, round trip %.1f ms", viewerDelayMs, viewerRttMs) }
+            logLine(line)
+        }
+        logSinceUs = now
+        logSent = 0; logCaptured = 0; logBytes = 0; logHeld = 0; logCuts = 0
+        logAnswerSumUs = 0; logAnswerMaxUs = 0; logAnswerN = 0
     }
 
     private func reportStats(now: UInt64) {
@@ -669,8 +793,15 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
         case "a":
             let s = UInt32(truncatingIfNeeded: m.int("s") ?? 0)
             let q = m.int("q") ?? 0
+            let arrived = nowMicros()
             queue.async { [weak self] in
                 guard let self = self else { return }
+                let sent = self.sentAtUs[Int(s & 255)]
+                if sent != 0, arrived > sent, self.seq &- s < 256 {
+                    self.noteAnswer(sentToAnswerUs: arrived - sent, now: arrived)
+                    self.windowAnswered += 1
+                    self.windowAnsweredBytes += self.sentSize[Int(s & 255)]
+                }
                 // Only ever forwards: a late acknowledgement of an older frame
                 // must not make newer ones look unseen.
                 if !self.everAcked || Int32(bitPattern: s &- self.ackedSeq) > 0 { self.ackedSeq = s }
@@ -691,6 +822,10 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 self.wantKey = true
                 self.trySubmit()
             }
+        case "vs":
+            // What the viewer itself measures, for the log.
+            let delay = m.double("d") ?? 0, rtt = m.double("r") ?? 0
+            queue.async { [weak self] in self?.viewerDelayMs = delay; self?.viewerRttMs = rtt }
         case "cfg":
             queue.async { [weak self] in self?.reconfigure(m) }
         default:

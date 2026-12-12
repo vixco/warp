@@ -162,7 +162,7 @@ function onVideo(buffer: ArrayBuffer) {
   const view = new DataView(buffer);
   const isKey = (view.getUint8(1) & 1) !== 0;
   const sequence = view.getUint32(4, true);
-  const timestamp = Number(view.getBigUint64(8, true));
+  const captured = Number(view.getBigUint64(8, true));
   stats.bytes += buffer.byteLength;
 
   if (waitingForKey) {
@@ -176,6 +176,11 @@ function onVideo(buffer: ArrayBuffer) {
     requestKey();
     return;
   }
+  // A sharpening pass carries the time of the picture it repeats; two of them
+  // in the decoder at once must not be taken for one frame, or one of the two
+  // would never be reported back.
+  let timestamp = captured;
+  while (inFlight.has(timestamp)) timestamp += 1;
   inFlight.set(timestamp, sequence);
   if (inFlight.size > 64) inFlight.delete(inFlight.keys().next().value!);
   try {
@@ -285,6 +290,8 @@ setInterval(() => {
   stats.fps = stats.frames;
   stats.mbps = stats.bytes * 8 / 1_000_000;
   stats.delay = stats.delayCount ? stats.delaySum / stats.delayCount : 0;
+  // What this side measures, for the Mac's log of the session.
+  if (stats.frames > 0) send({ t: 'vs', d: Math.round(stats.delay * 10) / 10, r: Math.round(stats.rtt * 10) / 10 });
   stats.frames = 0; stats.bytes = 0; stats.delaySum = 0; stats.delayCount = 0;
   updateBarStats();
   if (config.windowed) {

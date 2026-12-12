@@ -46,6 +46,19 @@ server.on('error', (error) => parentPort.postMessage({ error: String(error && er
 server.listen(workerData.port, '0.0.0.0', () => parentPort.postMessage({ ok: true }));
 `;
 
+/** What the engine reports (among it a line every five seconds on how each
+ *  screen's link is doing), kept so a session that felt slow can be looked
+ *  into afterwards: ~/Library/Logs/Warp/host.log. */
+function hostLog(line: string) {
+  try {
+    const file = path.join(app.getPath('logs'), 'host.log');
+    let size = 0;
+    try { size = fs.statSync(file).size; } catch { fs.mkdirSync(path.dirname(file), { recursive: true }); }
+    if (size > 2_000_000) fs.renameSync(file, file.replace(/\.log$/, '.old.log'));
+    fs.appendFileSync(file, `${new Date().toISOString()} ${line}\n`);
+  } catch { /* the log is a convenience */ }
+}
+
 function freeLocalPort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const probe = net.createServer();
@@ -194,6 +207,7 @@ export class HostEngine {
         resolve(message);
       } else if (message.ev === 'log') {
         console.log('[engine]', message.msg);
+        hostLog(String(message.msg));
       } else if (message.ev === 'mic-arriving') {
         // The client's microphone is about to be played into a sound input
         // device on this Mac; macOS wants the user's permission for that once.
