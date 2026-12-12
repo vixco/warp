@@ -41,6 +41,22 @@ canvas.width = config.width;
 canvas.height = config.height;
 const context = canvas.getContext('2d', { alpha: false, desynchronized: true })!;
 
+// With Windows set to a zoom like 175 %, a full-screen window comes out a
+// fraction of a pixel larger or smaller than the screen, and the whole picture
+// would be resampled to fit: everything a little soft. When the window is the
+// picture's size to within a couple of pixels, show the picture pixel for pixel.
+let pixelExact = false;
+function fitPicture(): void {
+  const dpr = window.devicePixelRatio || 1;
+  pixelExact = Math.abs(window.innerWidth * dpr - canvas.width) <= 2 &&
+    Math.abs(window.innerHeight * dpr - canvas.height) <= 2;
+  canvas.style.width = pixelExact ? `${canvas.width / dpr}px` : '';
+  canvas.style.height = pixelExact ? `${canvas.height / dpr}px` : '';
+  canvas.style.imageRendering = pixelExact ? 'pixelated' : '';
+}
+fitPicture();
+window.addEventListener('resize', fitPicture);
+
 // ---------------------------------------------------------------------------
 // Connection + decoding
 
@@ -124,6 +140,7 @@ function present(frame: VideoFrame) {
   if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
     canvas.width = frame.displayWidth;
     canvas.height = frame.displayHeight;
+    fitPicture();
   }
   context.drawImage(frame, 0, 0);
   if (clockOffset !== null) {
@@ -271,7 +288,7 @@ setInterval(() => {
   stats.frames = 0; stats.bytes = 0; stats.delaySum = 0; stats.delayCount = 0;
   updateBarStats();
   if (config.windowed) {
-    console.log(`stats display=${config.display} ${canvas.width}x${canvas.height} ${codec} fps=${stats.fps} ` +
+    console.log(`stats display=${config.display} ${canvas.width}x${canvas.height}${pixelExact ? ' exact' : ' scaled'} ${codec} fps=${stats.fps} ` +
       `delay=${stats.delay.toFixed(1)}ms mbps=${stats.mbps.toFixed(1)} rtt=${stats.rtt.toFixed(1)}ms queue=${decoder?.decodeQueueSize}` +
       (audioStats ? ` audio=${(audioStats.waiting / 48).toFixed(0)}/${(audioStats.target / 48).toFixed(0)}ms dry=${audioStats.underruns} skip=${audioStats.skips}` : ''));
   }

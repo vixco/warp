@@ -57,7 +57,8 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var compatible = false
     private var clientDecodeQueue = 0
     private var refineCount = 0
-    private static let refineAfterUs: [UInt64] = [55_000, 110_000, 180_000, 280_000, 420_000, 620_000, 900_000]
+    private static let refineAfterUs: [UInt64] = [55_000, 110_000, 170_000, 240_000, 320_000, 410_000,
+                                                  510_000, 620_000, 740_000, 870_000, 1_010_000, 1_160_000]
     private var timer: DispatchSourceTimer?
 
     // Adaptive bitrate.
@@ -65,6 +66,19 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastCutUs: UInt64 = 0
     /// The rate at which the link last choked.
     private var ceiling = 0
+    /// What moving pictures are encoded at right now (the target, or less
+    /// while the link is choking).
+    private var rateNow = 0
+    /// True while a still picture is being sharpened at a much higher rate.
+    private var boosted = false
+    /// The time the encoder is told, which never has a gap in it. The encoder
+    /// budgets by these times: told that a second went by without a frame, it
+    /// spends that second's bits on what comes next, so the first frames of a
+    /// window being dragged after a quiet moment came out almost three times
+    /// too big (measured: 350 KB a frame instead of 130) and choked the link
+    /// exactly when it mattered.
+    private var encoderClockUs: UInt64 = 0
+    private var lastStampedCaptureUs: UInt64 = 0
     private var lastAckUs: UInt64 = 0
     private var ackPatienceUs: UInt64 = 1_000_000
 
@@ -159,6 +173,8 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
                 return
             }
             encoder = enc
+            rateNow = targetBitrate
+            boosted = false
             forgetInflight()
         }
 
@@ -251,6 +267,8 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
         encoder = Encoder(width: width, height: height, hevc: options.hevc, bitrate: targetBitrate, fps: fps,
                           compatible: true)
         if encoder == nil { fail("hardware encoder unavailable"); return }
+        rateNow = targetBitrate
+        boosted = false
         wantKey = true
         trySubmit()
     }
@@ -357,6 +375,7 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
         lastCaptureUs = now
         refineCount = 0
         statCaptured += 1
+        setBoosted(false)
         trySubmit()
     }
 
@@ -373,7 +392,7 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func congested() -> Bool {
         // More than about 80 ms of picture still waiting to leave this Mac.
-        if conn.pendingBytes > max(200_000, (encoder?.bitrate ?? targetBitrate) / 100) { return true }
+        if conn.pendingBytes > max(400_000, rateNow / 100) { return true }
         if clientDecodeQueue > 4 { return true }
         if everAcked {
             let outstanding = Int(seq &- ackedSeq)
@@ -434,6 +453,8 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func submit(_ buffer: CVPixelBuffer, captureUs: UInt64) {
         guard let encoder = encoder else { return }
+        // A full picture at the sharpening rate would be enormous.
+        if wantKey { setBoosted(false) }
         inflight += 1
         engine.encoderBusy.mutate { $0 += 1 }
         seq &+= 1
@@ -442,7 +463,14 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
         wantKey = false
         let submitted = nowMicros()
         lastSubmitUs = submitted
-        encoder.encode(buffer, ptsMicros: captureUs, forceKey: key) { [weak self] data, isKey in
+        // Real spacing up to a quarter of the top rate (so 60 fps video keeps
+        // its full budget per frame), never more; a repeat of the same picture
+        // counts as one frame.
+        let frameUs = UInt64(1_000_000 / max(1, fps))
+        let apart = captureUs > lastStampedCaptureUs ? captureUs - lastStampedCaptureUs : 0
+        encoderClockUs += min(max(apart, frameUs), frameUs * 4)
+        lastStampedCaptureUs = captureUs
+        encoder.encode(buffer, ptsMicros: encoderClockUs, forceKey: key) { [weak self] data, isKey in
             guard let self = self else { return }
             let finished = nowMicros()
             if var frame = data {
@@ -499,9 +527,11 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
                   now - lastCaptureUs > VideoSession.refineAfterUs[refineCount] {
             // The screen went still: encode the same picture again. Every
             // pass spends its bits on detail instead of motion, so text is
-            // crisp within a fraction of a second (measured: 45 dB while
-            // scrolling, 47 after the first pass, 48 after more).
+            // crisp within a fraction of a second.
             refineCount += 1
+            // The first pass comes at the ordinary rate, so anything that
+            // changes more than a few times a second never reaches the rest.
+            setBoosted(refineCount >= 2 && !compatible && rateNow >= targetBitrate)
             trySubmit()
         }
 
@@ -564,28 +594,46 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    /// A still picture is encoded again and again; given a far bigger budget
+    /// each pass removes most of what compression left, down to a picture that
+    /// can no longer be told from the Mac's own (measured on text: 45 dB
+    /// while scrolling, 48 after one pass, 51 after five, 55 after twelve; at
+    /// the ordinary rate it stalls at 48). About 2 MB over one second, once.
+    private var stillBitrate: Int {
+        return min(600_000_000, Int(Double(width * height) * 0.6 * 240))
+    }
+
+    private func setBoosted(_ on: Bool) {
+        guard on != boosted else { return }
+        boosted = on
+        encoder?.setBitrate(on ? max(rateNow, stillBitrate) : rateNow)
+    }
+
     /// The link (or the viewer) cannot keep up right now: spend fewer bits at
     /// once, so the backlog is gone in a few frames instead of a few seconds.
     private func backOff(_ now: UInt64) {
         lastCongestedUs = now
         guard let encoder = encoder, now &- lastCutUs > 250_000 else { return }
         lastCutUs = now
-        ceiling = encoder.bitrate
-        encoder.setBitrate(max(4_000_000, Int(Double(encoder.bitrate) * 0.7)))
+        ceiling = rateNow
+        rateNow = max(4_000_000, Int(Double(rateNow) * 0.7))
+        boosted = false
+        encoder.setBitrate(rateNow)
     }
 
     /// Back up after a second without trouble: quickly to just under the rate
     /// that choked, carefully beyond it. A link that has been fine for a while
     /// gets the benefit of the doubt. On a healthy LAN none of this ever moves.
     private func recoverBitrate(_ now: UInt64) {
-        guard let encoder = encoder, encoder.bitrate < targetBitrate,
+        guard let encoder = encoder, rateNow < targetBitrate,
               now &- lastCongestedUs > 1_000_000 else { return }
         if ceiling == 0 || now &- lastCongestedUs > 6_000_000 { ceiling = targetBitrate }
         let near = Int(Double(ceiling) * 0.9)
-        let next = encoder.bitrate < near
-            ? min(near, Int(Double(encoder.bitrate) * 1.08) + 1)
-            : Int(Double(encoder.bitrate) * 1.004) + 1
-        encoder.setBitrate(min(targetBitrate, next))
+        let next = rateNow < near
+            ? min(near, Int(Double(rateNow) * 1.08) + 1)
+            : Int(Double(rateNow) * 1.004) + 1
+        rateNow = min(targetBitrate, next)
+        if !boosted { encoder.setBitrate(rateNow) }
     }
 
     private func reportStats(now: UInt64) {
@@ -602,7 +650,7 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
             "drop": statDropped,
             "mbps": (Double(statBytes) * 8 / seconds / 1_000_000 * 10).rounded() / 10,
             "enc": statSent > 0 ? Double(statEncodeUs) / Double(statSent) / 1000 : 0,
-            "target": Double(encoder?.bitrate ?? 0) / 1_000_000,
+            "target": Double(rateNow) / 1_000_000,
             "rate": fps,
         ]
         conn.sendJSON(message)
@@ -654,6 +702,8 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
         if let q = m.double("quality") {
             options.quality = min(max(q, 0.3), 3)
             applyRatePolicy()
+            rateNow = targetBitrate
+            boosted = false
             encoder?.setBitrate(targetBitrate)
         }
         conn.sendJSON(["t": "rate", "fps": fps, "hz": nativeHz])
