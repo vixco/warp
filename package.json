@@ -7,7 +7,7 @@
   "license": "MIT",
   "author": "Tovix <info@tovix.nl>",
   "scripts": {
-    "build:native": "bash scripts/build-native.sh",
+    "build:native": "node -e \"process.platform === 'darwin' ? require('child_process').execFileSync('bash', ['scripts/build-native.sh'], { stdio: 'inherit' }) : console.log('skip native engine (macOS only)')\"",
     "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
     "build:ts": "tsc -p tsconfig.main.json && tsc -p tsconfig.renderer.json",
     "test": "npm run build:ts && node --test tests/*.test.cjs",
