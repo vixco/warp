@@ -66,6 +66,8 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
     private var statCallbacks = 0
     private var lastCallbackUs: UInt64 = 0
     private var watchFromUs: UInt64 = 0
+    /// When the viewer last said anything (it pings every second).
+    private let lastHeard = Atomic<UInt64>(nowMicros())
     private var statSent = 0
     private var statDropped = 0
     private var statBytes = 0
@@ -409,6 +411,14 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
             trySubmit()
         }
 
+        // A viewer that has been silent this long is gone (its computer slept,
+        // the cable was pulled): stop encoding for nobody.
+        if now > lastHeard.get(), now - lastHeard.get() > 8_000_000 {
+            logLine("video \(conn.id): viewer went silent; closing")
+            conn.close()
+            return
+        }
+
         // ScreenCaptureKit reports on every refresh, also when nothing on the
         // screen moves. Silence means the capture died without saying so
         // (displays rearranged, lid closed, the Mac woke up): start it again.
@@ -488,6 +498,7 @@ final class VideoSession: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Called on the network queue.
     func handle(_ m: [String: Any]) {
         guard let t = m.string("t") else { return }
+        lastHeard.set(nowMicros())
         switch t {
         case "ping":
             conn.sendJSON(["t": "pong", "c": m["c"] ?? 0, "h": Double(nowMicros()) / 1000])

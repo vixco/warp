@@ -62,7 +62,9 @@ final class ClientConnection {
                 default:
                     break
                 }
-            } else if data == nil && context == nil {
+            } else if meta == nil {
+                // Not a WebSocket message: the other end closed the socket
+                // without saying goodbye.
                 self.finish()
                 return
             }

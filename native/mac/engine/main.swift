@@ -50,6 +50,7 @@ final class Engine {
                 conn.close()
                 return
             }
+            self.byToken.mutate { $0[conn.id] = (token, conn) }
             switch type {
             case "start": self.bindVideo(conn, m)
             case "audio": self.bindAudio(conn)
@@ -59,6 +60,9 @@ final class Engine {
     }
 
     private let bound = Atomic<Set<Int>>([])
+    /// Which session token each open connection came in with, so ending a
+    /// session ends its connections too, also ones whose other end vanished.
+    private let byToken = Atomic<[Int: (String, ClientConnection)]>([:])
     private func isBound(_ conn: ClientConnection) -> Bool { return bound.get().contains(conn.id) }
 
     private func bindVideo(_ conn: ClientConnection, _ m: [String: Any]) {
@@ -93,6 +97,7 @@ final class Engine {
             guard let self = self else { return }
             self.audio.remove(conn)
             self.bound.mutate { $0.remove(conn.id) }
+            self.byToken.mutate { $0[conn.id] = nil }
             DispatchQueue.main.async { self.audioCount -= 1; self.announce() }
         }
         audio.add(conn)
@@ -101,6 +106,7 @@ final class Engine {
 
     private func videoEnded(_ conn: ClientConnection) {
         bound.mutate { $0.remove(conn.id) }
+        byToken.mutate { $0[conn.id] = nil }
         guard let session = sessions.removeValue(forKey: conn.id) else { return }
         session.stop()
         if sessions.isEmpty {
@@ -168,7 +174,11 @@ final class Engine {
             if let t = m.string("token"), !t.isEmpty { tokens.mutate { $0.insert(t) } }
 
         case "revoke":
-            if let t = m.string("token") { tokens.mutate { $0.remove(t) } }
+            if let t = m.string("token") {
+                tokens.mutate { $0.remove(t) }
+                let stale = byToken.get().values.filter { $0.0 == t }.map { $0.1 }
+                for conn in stale { conn.close() }
+            }
 
         case "layout":
             let client = m.string("client") ?? "default"
